@@ -84,7 +84,7 @@ v1 包含：
 
 | `error` | 适用工具 | 含义 | 环境失败 |
 | --- | --- | --- | --- |
-| `invalid_arguments` | 四个工具 | 参数缺字段、类型不对，或超出长度与条数限制 | 否 |
+| `invalid_arguments` | 四个工具 | 参数缺字段、类型不对、超出长度与条数限制，或取值不在允许范围内 | 否 |
 | `url_not_allowed` | `fetch_url`、`cite` | URL 不是本题 `source_urls` 中的字符串；或 `cite` 的 URL 不是一次成功抓取的请求 URL 或最终 URL | 否 |
 | `unknown_source` | `extract_fields` | `source_id` 对不上本题一次成功的 `fetch_url` | 否 |
 | `evidence_rejected` | `extract_fields`、`cite` | 证据或值没有通过子串或数值规则 | 否 |
@@ -96,6 +96,7 @@ v1 包含：
 | `timeout` | `fetch_url` | 超过 `fetch_timeout_s` | 是 |
 | `redirect_rejected` | `fetch_url` | 重定向超过 3 次，或跳出 HTTPS，或主机改变 | 是 |
 | `address_rejected` | `fetch_url` | 解析到环回、链路本地、私网或未指定地址 | 是 |
+| `network_error` | `fetch_url` | DNS 解析、连接、TLS 或响应读取失败，且不属于其他环境错误码 | 是 |
 | `snapshot_missing` | `fetch_url` | 回放时没有该 URL 的预抓取记录，或成功记录的正文文件不在 | 是 |
 | `snapshot_mismatch` | `fetch_url` | 正文哈希与 manifest 记录不一致 | 是 |
 
@@ -141,11 +142,15 @@ v1 包含：
 字符集按下面的顺序，只取第一个能确定的结果；非法序列替换为 U+FFFD：
 
 1. BOM：UTF-8、UTF-16LE 或 UTF-16BE。
-2. HTTP `Content-Type` 的 `charset` 参数。
+2. `Content-Type` 的 `charset` 参数。live 取最终响应的头；回放取 manifest 里保存的同一原始头值。
 3. 仅当按下面的类型规则把正文当 HTML 时：在原始字节前 1024 字节里做 ASCII 预扫描，读取 `<meta charset="...">`，或 `http-equiv` 为 `content-type` 时的 `charset`。
 4. UTF-8。
 
-类型规则：媒体类型含 `html` 时走 HTML。其余 JSON、XML、纯文本，以及媒体类型缺失且去掉 BOM 与前导空白后不以 `<` 开头的正文，都把解码结果直接当作 `text`，不去标签。
+媒体类型是 `Content-Type` 里分号之前的类型，比较时不分大小写。没有该头时，媒体类型算缺失。live 与回放使用同一套步骤；回放不访问网络，也不另选一套转换。
+
+- 媒体类型含 `html`：按 HTML。
+- 媒体类型缺失，且去掉 BOM 与前导空白后的字节以 `<` 开头：按 HTML。
+- 其余都按纯文本，只做字符集解码，不去标签。这包括 JSON、XML、`text/plain`，也包括没有单独列出的类型，其中有 `application/octet-stream` 与 `application/pdf`，以及媒体类型缺失且不以 `<` 开头的正文。
 
 HTML 按 HTML5 解析，并按下面的顺序得到文本：
 
@@ -157,6 +162,8 @@ HTML 按 HTML5 解析，并按下面的顺序得到文本：
 送给模型的 `text` 是上述结果的前 `model_text_chars` 个 Unicode 码位。更长时只保留这个前缀，并设 `text_truncated: true`。`extract_fields` 与 `cite` 的证据只在这个前缀里查找。出题时须确认评分要用的原文落在前缀内，否则该题不能进入冻结集。
 
 不联网夹具必须包含这一段 HTML：`<table><tr><td>6378.137</td><td>6356.752</td></tr></table>`。得到的 `text` 必须同时含有被空白隔开的 `6378.137` 与 `6356.752`，且不得含有子串 `6378.1376356.752`。
+
+另一条不联网夹具使用同一份响应字节和同一条 manifest 记录（含 `content_type`）。按 live 与按 replay 走第 4.1 节，得到的 `text` 必须相同。
 
 失败时不返回 `text`，`ok` 为 `false`，`error` 取第 4 节表中适用于 `fetch_url` 的值。`url_not_allowed` 与 `invalid_arguments` 是参数错误，不是 `tool_error`。
 
@@ -205,7 +212,7 @@ HTML 按 HTML5 解析，并按下面的顺序得到文本：
 {"url": "https://example.invalid/a", "evidence": "population 1 234", "field": "population"}
 ```
 
-`url` 必须是本题一次成功抓取的 `requested_url` 或 `final_url`，否则 `error` 为 `url_not_allowed`。`field` 必须是本题某个 `answer_fields.name`。`evidence` 使用与 `extract_fields` 相同的子串规则，长度 1–400。证据不在送给模型的 `text` 前缀里时，`error` 为 `evidence_rejected`。成功引用最多 8 条，超出时 `error` 为 `citation_limit`。参数形状不对时 `error` 为 `invalid_arguments`。
+`url` 必须是本题一次成功抓取的 `requested_url` 或 `final_url`，否则 `error` 为 `url_not_allowed`。`field` 不是本题某个 `answer_fields.name` 时，`error` 为 `invalid_arguments`。`evidence` 使用与 `extract_fields` 相同的子串规则，长度 1–400。证据不在送给模型的 `text` 前缀里时，`error` 为 `evidence_rejected`。成功引用最多 8 条，超出时 `error` 为 `citation_limit`。参数形状不对时，`error` 也是 `invalid_arguments`。
 
 最终答案里的引用集合就是成功的 `cite` 调用，模型不能在 `final` 消息里另附引用。
 
@@ -265,7 +272,7 @@ v1 的题目按顺序逐题执行，不并行，以免同时压向同一公开�
 未通过时恰好一个 `failure_type`。判定按下面的顺序，命中即停止。顺序先看工具契约和抓取环境，再看有没有答案，然后看抽取、计算、引用，最后才是其余答错。
 
 1. `disallowed_calls > 0` → `disallowed_tool`。
-2. 至少一次 `fetch_url` 的 `error` 属于环境失败，且该题没有任何一次成功的 `fetch_url` → `tool_error`。这些环境失败里若有 `snapshot_missing` 或 `snapshot_mismatch`，详情为 `incomplete_snapshot`，否则为 `fetch_failed`。`invalid_arguments` 与 `url_not_allowed` 不参与本步，也不能单独造成 `tool_error`。
+2. 至少一次 `fetch_url` 的 `error` 属于环境失败，且该题没有任何一次成功的 `fetch_url` → `tool_error`。这些环境失败里若有 `snapshot_missing` 或 `snapshot_mismatch`，详情为 `incomplete_snapshot`，否则为 `fetch_failed`。`network_error` 也用 `fetch_failed`，不新增详情码。`invalid_arguments` 与 `url_not_allowed` 不参与本步，也不能单独造成 `tool_error`。
 3. 没有结构合法的 `final` → `no_answer`。若该题超时，详情为 `timeout`；否则若曾经提交过无法通过结构校验的 `final`，详情为 `schema_invalid`。
 4. `gold.extracted` 存在、`extracted_complete` 为 `false`、且 `value_score` 低于阈值 → `extraction_miss`。
 5. 本节里「与 `gold` 不相等」指该字段没有通过本题 `scoring` 的比较。同时满足以下三点时，才在本步判定计算：`calculate` 属于 `require_tools`，`extracted_complete` 为 `true`，且至少一个应计算字段的最终值与 `gold` 不相等。若这些不相等的应计算字段中，存在一个字段没有任何成功 `calculate` 的 `result` 等于它的 `gold`，则类型为 `calculation_error`。一次成功的 `calculate` 都没有时，详情为 `no_calculate_call`，否则为 `bad_calculate_result`。若每个不相等的应计算字段其实都已有一次计算结果等于 `gold`，本步不命中，继续向下判断。没有应计算字段时，本步不命中。
@@ -349,7 +356,9 @@ runs/<run_id>/snapshots/<content_hash>
 
 同一题、同一 `requested_url` 只有这一条预抓取记录。模型再次调用 `fetch_url` 时返回同一条，不新抓，也不另存一份快照。同一 URL 出现在不同题目里时，各题各有一条记录；正文哈希相同时可以共用同一个 `snapshots/<content_hash>` 文件。
 
-`manifest.json` 的每条记录包含 `item_id`、`requested_url`、`ok`、`error`、`final_url`、`content_hash`、`byte_length`、`truncated`。`content_hash` 在失败时为 `null`。快照正文留在产生预抓取的那次运行目录里，不提交进 git。`report.json` 记录哈希与不超过 400 字的证据引文，不嵌入页面正文。
+`manifest.json` 的每条记录包含 `item_id`、`requested_url`、`ok`、`error`、`final_url`、`content_type`、`content_hash`、`byte_length`、`truncated`。`content_type` 是最终响应 `Content-Type` 头的原始值，含参数；没有该头，或根本没有响应时为 `null`。`content_hash` 在失败时为 `null`。快照正文留在产生预抓取的那次运行目录里，不提交进 git。`report.json` 记录哈希与不超过 400 字的证据引文，不嵌入页面正文。
+
+回放用保存的字节和这条记录里的 `content_type` 重建 `text`，步骤与 live 的第 4.1 节相同。`fetch_url` 返回的 `content_type` 也是这个值。
 
 每次运行都在报告里写 `snapshot_source_run_id`：
 
@@ -615,7 +624,7 @@ M1 用固定轨迹夹具覆盖「通过」以及全部 7 个失败类型。夹�
 
 下列条目在硬截止前全部成立。证据是测试名称或官方 `report.json` 的路径，写在 `docs/ITERATION_LOG.md` 末尾的「验收」节。
 
-1. 工具只有 `fetch_url`、`extract_fields`、`calculate`、`cite`，行为符合第 4 节，并包含第 4.1 节的 HTML 表格夹具。
+1. 工具只有 `fetch_url`、`extract_fields`、`calculate`、`cite`，行为符合第 4 节，并包含第 4.1 节的 HTML 表格夹具，以及同一份字节加同一条 manifest 记录在 live 与 replay 得到相同 `text` 的夹具。
 2. `eval/frozen/v1.0.0.yaml` 通过加载器，题量在 12–20，目标 20。每题含第 6 节要求的字段，且题干不含 `gold`。
 3. 系统提示与每题用户消息不含 `gold`，也不按题号分支。
 4. 命令 `python -m tool_agent_eval.runner --suite eval/frozen/v1.0.0.yaml` 写出 `report.json` 与 `report.md`，其中有总成功率、七类失败计数，以及 `comparison`。首次运行为 `no_previous_run`。
@@ -633,7 +642,7 @@ M1 用固定轨迹夹具覆盖「通过」以及全部 7 个失败类型。夹�
 | 里程碑 | 日期 | 完成定义 |
 | --- | --- | --- |
 | M0 需求入仓 | 2026-12-02 | `README.md`、`docs/REQUIREMENTS.md`、`docs/EVAL_SPEC.md`、`docs/ROLES.md` 进入默认分支 |
-| M1 工具与评分器 | 2026-12-09 | 四个工具可用；评分器夹具覆盖通过和 7 类失败；HTML 表格夹具证明相邻单元格不会粘成 `6378.1376356.752`；夹具不访问网络、不调用模型 |
+| M1 工具与评分器 | 2026-12-09 | 四个工具可用；评分器夹具覆盖通过和 7 类失败；HTML 表格夹具证明相邻单元格不会粘成 `6378.1376356.752`；同一份字节加同一条 manifest 记录在 live 与 replay 得到相同 `text`；夹具不访问网络、不调用模型 |
 | M2 智能体回路 | 2026-12-16 | 开发集至少 2 题在 live 模式下跑完并得到结构合法的 `final`。此时冻结集可以尚未写满 |
 | M3 冻结 v1 | 2026-12-23 | `eval/frozen/v1.0.0.yaml` 通过加载器。题量 20；若使用预批准收缩，则不少于 12，并在记录中写明。`gold` 已于冻结日重开来源核对 |
 | M4 一条命令与报告 | 2026-12-30 | 第 7.1 节的命令对冻结集写出两份报告。尚无历史时，对比状态为 `no_previous_run`，并使用锁定句子 |
