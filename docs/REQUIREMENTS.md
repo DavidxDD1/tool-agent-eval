@@ -12,7 +12,7 @@
 | 官方运行 | 对该冻结文件的全量运行，`official` 为 `true`，且每题都有结果 |
 | 成功率 | 官方运行中通过题数 / 题目总数 |
 | 失败类型 | 未通过题目的一个主标签，全集合计 7 个 |
-| 可归因对比 | `agent_delta_valid` 为 `true` 的前后对比：套件字节相同，且后一次回放前一次的抓取快照 |
+| 可归因对比 | `agent_delta_valid` 为 `true` 的前后对比：套件字节相同，本次是回放，`replay_of` 等于基线，且每题全部 `source_urls` 都来自同一次预抓取快照 |
 
 ## 1. 背景与使用者需要
 
@@ -70,13 +70,42 @@ v1 包含：
 
 运行器只执行本题 `allowed_tools` 里的工具。模型提出名单之外的工具时，该次调用不执行，记 `ok: false`，`error` 为 `disallowed`，并把这一步计为 `disallowed_calls`。四个工具都不接受模型自由指定的 HTTP 头、文件路径或代码。
 
-单题最多 8 次模型往返，墙钟 120 秒。抓取超时 20 秒。这些上限写进报告的运行配置，使两次运行可以对照。
+单题最多 8 次模型往返，模型循环墙钟 120 秒。抓取超时 20 秒。响应体最多 2_000_000 字节。送给模型的单次 `text` 最多 32_000 个 Unicode 码位。这些上限都写入报告的 `limits`，两次运行对照的是同一组数字：
+
+| `limits` 键 | 值 |
+| --- | --- |
+| `max_steps` | 8 |
+| `item_timeout_s` | 120 |
+| `fetch_timeout_s` | 20 |
+| `max_body_bytes` | 2000000 |
+| `model_text_chars` | 32000 |
+
+参数不合法与抓取失败使用不同的 `error`。只有下表标成「环境失败」的 `fetch_url` 错误才进入 `tool_error` 和第 5.4 节的 `fetch_errors`。参数错误留在 `tool_calls` 里，不记成环境故障。
+
+| `error` | 适用工具 | 含义 | 环境失败 |
+| --- | --- | --- | --- |
+| `invalid_arguments` | 四个工具 | 参数缺字段、类型不对，或超出长度与条数限制 | 否 |
+| `url_not_allowed` | `fetch_url`、`cite` | URL 不是本题 `source_urls` 中的字符串；或 `cite` 的 URL 不是一次成功抓取的请求 URL 或最终 URL | 否 |
+| `unknown_source` | `extract_fields` | `source_id` 对不上本题一次成功的 `fetch_url` | 否 |
+| `evidence_rejected` | `extract_fields`、`cite` | 证据或值没有通过子串或数值规则 | 否 |
+| `citation_limit` | `cite` | 成功引用已经有 8 条 | 否 |
+| `syntax` | `calculate` | 表达式不符合第 4.3 节的语法 | 否 |
+| `division_by_zero` | `calculate` | 除以零 | 否 |
+| `disallowed` | 任一 | 工具不在本题 `allowed_tools` 中 | 否 |
+| `http_status` | `fetch_url` | 最终 HTTP 状态不是 200 | 是 |
+| `timeout` | `fetch_url` | 超过 `fetch_timeout_s` | 是 |
+| `redirect_rejected` | `fetch_url` | 重定向超过 3 次，或跳出 HTTPS，或主机改变 | 是 |
+| `address_rejected` | `fetch_url` | 解析到环回、链路本地、私网或未指定地址 | 是 |
+| `snapshot_missing` | `fetch_url` | 回放时没有该 URL 的预抓取记录，或成功记录的正文文件不在 | 是 |
+| `snapshot_mismatch` | `fetch_url` | 正文哈希与 manifest 记录不一致 | 是 |
 
 ### 4.1 `fetch_url`
 
 读取一个公开 HTTPS 资源。
 
-参数：`{"url": "<https url>"}`。`url` 必须与本题某个 `source_urls` 字符串完全一致。
+参数：`{"url": "<https url>"}`。`url` 必须与本题某个 `source_urls` 字符串完全一致，否则 `error` 为 `url_not_allowed`。
+
+下面的网络规则只用于运行器的预抓取。模型调用 `fetch_url` 时不再访问网络，只返回第 7.2 节那一条预抓取记录。
 
 行为：
 
@@ -85,7 +114,7 @@ v1 包含：
 - 最多跟随 3 次重定向；每一跳仍是 HTTPS，且主机与最初请求的主机相同
 - 拒绝带用户信息的 URL、非 HTTPS、IP 字面量主机
 - DNS 结果若含环回、链路本地、私网或未指定地址（`0.0.0.0`、`::`），该次调用失败
-- 最多读取 2_000_000 字节。超出则截断并设 `truncated: true`
+- 最多读取 `max_body_bytes` 字节。超出则截断并设 `truncated: true`
 - 只有最终 HTTP 状态 200 算成功
 
 成功时保存原始字节供回放，并向模型返回：
@@ -98,22 +127,38 @@ v1 包含：
   "status": 200,
   "content_type": "text/html",
   "truncated": false,
+  "text_truncated": false,
   "byte_length": 1200,
   "content_hash": "sha256:<64 hex>",
   "text": "供给模型与证据核对的文本"
 }
 ```
 
-`source_id` 按该题调用顺序编号：`s1`、`s2`…… `content_hash` 是实际保存字节的 SHA-256，前缀 `sha256:`。截断时哈希针对保存下来的前缀。
+`source_id` 按该题预抓取顺序编号：`s1`、`s2`……同一题、同一 `requested_url` 只有这一条。`content_hash` 是实际保存字节的 SHA-256，前缀 `sha256:`。字节截断时哈希针对保存下来的前缀。
 
-`text` 的生成必须确定、且不调用模型：
+`text` 的生成必须确定，且不调用模型。证据核对使用送给模型的这段 `text`，不再另做一份可读化结果。
 
-- JSON、XML、纯文本：按 UTF-8 解码，非法字节用替换字符，再按字节上限截断
-- HTML：去掉 `script` 与 `style`，去掉标签，按文档顺序保留文本，再做与证据相同的空白规范化
+字符集按下面的顺序，只取第一个能确定的结果；非法序列替换为 U+FFFD：
 
-证据核对使用这份 `text`，不再使用另一份可读化结果。因此模型看到的正文和评分器核对的正文是同一段。
+1. BOM：UTF-8、UTF-16LE 或 UTF-16BE。
+2. HTTP `Content-Type` 的 `charset` 参数。
+3. 仅当按下面的类型规则把正文当 HTML 时：在原始字节前 1024 字节里做 ASCII 预扫描，读取 `<meta charset="...">`，或 `http-equiv` 为 `content-type` 时的 `charset`。
+4. UTF-8。
 
-失败时不返回 `text`，`ok` 为 `false`，`error` 取 `http_status`、`timeout`、`redirect_rejected`、`address_rejected`、`snapshot_missing`、`snapshot_mismatch` 之一。
+类型规则：媒体类型含 `html` 时走 HTML。其余 JSON、XML、纯文本，以及媒体类型缺失且去掉 BOM 与前导空白后不以 `<` 开头的正文，都把解码结果直接当作 `text`，不去标签。
+
+HTML 按 HTML5 解析，并按下面的顺序得到文本：
+
+1. 删除整棵子树：`script`、`style`、`noscript`、`template`、`svg`、`math`、`iframe`、`head`。
+2. 字符引用使用 HTML5 解析结果。`&amp;` 成为 `&`，`&nbsp;` 与 `&#160;` 成为 U+00A0。
+3. 按文档顺序遍历。进入或离开下列元素时，若上一个已输出字符还不是空白，先输出一个 U+0020：`address`、`article`、`aside`、`blockquote`、`br`、`caption`、`dd`、`div`、`dl`、`dt`、`figcaption`、`figure`、`footer`、`h1`、`h2`、`h3`、`h4`、`h5`、`h6`、`header`、`hr`、`li`、`main`、`nav`、`ol`、`p`、`pre`、`section`、`table`、`tbody`、`thead`、`tfoot`、`tr`、`td`、`th`、`ul`。`br` 与 `hr` 本身不另贡献文本。
+4. 空白规范化：Unicode NFKC；把 U+0009、U+000A、U+000C、U+000D、U+0020、U+00A0 的连续片段压成一个 U+0020；去掉首尾空白。
+
+送给模型的 `text` 是上述结果的前 `model_text_chars` 个 Unicode 码位。更长时只保留这个前缀，并设 `text_truncated: true`。`extract_fields` 与 `cite` 的证据只在这个前缀里查找。出题时须确认评分要用的原文落在前缀内，否则该题不能进入冻结集。
+
+不联网夹具必须包含这一段 HTML：`<table><tr><td>6378.137</td><td>6356.752</td></tr></table>`。得到的 `text` 必须同时含有被空白隔开的 `6378.137` 与 `6356.752`，且不得含有子串 `6378.1376356.752`。
+
+失败时不返回 `text`，`ok` 为 `false`，`error` 取第 4 节表中适用于 `fetch_url` 的值。`url_not_allowed` 与 `invalid_arguments` 是参数错误，不是 `tool_error`。
 
 ### 4.2 `extract_fields`
 
@@ -125,14 +170,16 @@ v1 包含：
 {
   "source_id": "s1",
   "fields": [
-    {"name": "population", "value": "1234", "evidence": "population 1 234"}
+    {"name": "population", "type": "integer", "value": "1234", "evidence": "population 1 234"}
   ]
 }
 ```
 
-`source_id` 必须指向本题一次成功的 `fetch_url`。`fields` 长度 1–8。`evidence` 长度 1–400。
+`type` 必填，取 `string`、`integer`、`number` 之一。工具只根据这个 `type` 选择下面的比对规则，不凭字段名猜测。`name` 若与本题某个 `answer_fields.name` 相同，则 `type` 必须与该答案字段的 `type` 相同，否则 `error` 为 `invalid_arguments`。`name` 可以不是答案字段名，以便抽出只出现在 `gold.extracted` 里的输入；这时使用参数里的 `type`。
 
-空白规范化：Unicode NFKC，首尾去空白，连续空白压成一个 U+0020。证据比较始终区分大小写。
+`source_id` 必须指向本题一次成功的 `fetch_url`，否则 `error` 为 `unknown_source`。`fields` 长度 1–8。`evidence` 长度 1–400。参数形状不对时 `error` 为 `invalid_arguments`。
+
+空白规范化：Unicode NFKC，首尾去空白，连续空白压成一个 U+0020。这里的空白与第 4.1 节 HTML 文本的空白字符相同。证据比较始终区分大小写。
 
 工具对每个字段：
 
@@ -140,7 +187,7 @@ v1 包含：
 2. `string`：规范化后的 `value` 必须是规范化 `evidence` 的子串。
 3. `integer` 与 `number`：从 `evidence` 去掉空格、逗号、下划线、`U+00A0`、`U+202F` 后，取出其中极大的「数字与小数点」片段；至少有一个片段按十进制解析后等于 `value`。不允许只匹配更长数字串的一部分，因此 `1234` 可以来自 `1 234`，但不能靠截断 `12340` 得到。
 
-全部字段通过则 `ok` 为 `true`，并回传这些字段。任一字段失败则整次 `ok` 为 `false`，指出失败字段，不写入成功抽取结果。
+全部字段通过则 `ok` 为 `true`，并回传这些字段。任一字段的证据或值未通过时，整次 `ok` 为 `false`，`error` 为 `evidence_rejected`，并指出失败字段，不写入成功抽取结果。
 
 ### 4.3 `calculate`
 
@@ -148,7 +195,7 @@ v1 包含：
 
 语法只接受数字、小数点、`+`、`-`、`*`、`/`、括号和空格。表达式最长 200 个字符，运算符最多 32 个。无函数、无变量、无指数、无位运算。实现使用十进制，精度 28，舍入方式为 half-even。除不尽时按该精度给结果。除以零失败。v1 的冻结题使用能除尽的算式。
 
-成功时返回 `{"result": "<canonical decimal>"}`。`100*2` 的结果是 `"200"`。典范形式是定点十进制：无正号、无指数、无尾随小数 0、负零写成 `0`。失败时 `ok` 为 `false`，`error` 为 `syntax` 或 `division_by_zero`。
+成功时返回 `{"result": "<canonical decimal>"}`。`100*2` 的结果是 `"200"`。典范形式是定点十进制：无正号、无指数、无尾随小数 0、负零写成 `0`。表达式不是字符串、超长或运算符过多时，`error` 为 `invalid_arguments`。语法不通过时 `error` 为 `syntax`。除以零时 `error` 为 `division_by_zero`。
 
 ### 4.4 `cite`
 
@@ -158,7 +205,7 @@ v1 包含：
 {"url": "https://example.invalid/a", "evidence": "population 1 234", "field": "population"}
 ```
 
-`url` 必须是本题一次成功抓取的 `requested_url` 或 `final_url`。`field` 必须是本题某个 `answer_fields.name`。`evidence` 使用与 `extract_fields` 相同的子串规则，长度 1–400。成功引用最多 8 条，超出则该次失败。
+`url` 必须是本题一次成功抓取的 `requested_url` 或 `final_url`，否则 `error` 为 `url_not_allowed`。`field` 必须是本题某个 `answer_fields.name`。`evidence` 使用与 `extract_fields` 相同的子串规则，长度 1–400。证据不在送给模型的 `text` 前缀里时，`error` 为 `evidence_rejected`。成功引用最多 8 条，超出时 `error` 为 `citation_limit`。参数形状不对时 `error` 为 `invalid_arguments`。
 
 最终答案里的引用集合就是成功的 `cite` 调用，模型不能在 `final` 消息里另附引用。
 
@@ -168,7 +215,7 @@ v1 包含：
 
 系统提示对所有题目相同，存放在仓库内的单一模板中。模板说明四个工具的参数、JSON 输出合同，以及必须依据抓取文本作答。模板不包含任何题目的 `id`、`gold`、来源正文或按题分支。
 
-每题的用户消息只包含 `question`、`source_urls`、`allowed_tools`、`answer_fields` 的 `name`、`type` 与 `description`。
+每题的用户消息只包含 `question`、`source_urls`、`allowed_tools`、`answer_fields` 的 `name`、`type`、`description` 与 `computed`。省略的 `computed` 在消息里写成 `false`。
 
 构建该消息的代码不读取 `docs/`。测试必须扫描系统提示与消息构造结果，确认其中不出现冻结集或开发集的 `gold` 值，也不出现按 `id` 分支的条件。
 
@@ -188,7 +235,7 @@ v1 包含：
 
 第一次输出无法解析为 JSON 时，运行器追加一条指出解析失败的用户消息，该次往返已经计步。不另开聊天通道。步数用尽或墙钟用尽时结束该题。
 
-工具结果以角色 `tool` 的 JSON 消息追加到对话，其中包含 `ok`，以及第 4 节的输出或 `error`。`fetch_url` 返回给模型的 `text` 可以截断到已保存正文；报告不嵌入这段正文。
+工具结果以角色 `tool` 的 JSON 消息追加到对话，其中包含 `ok`，以及第 4 节的输出或 `error`。`fetch_url` 返回给模型的 `text` 只到 `model_text_chars` 个码位，规则见第 4.1 节。报告不嵌入这段正文。
 
 适配器接口为：给定消息列表，返回一段文本。温度固定为 0。环境变量 `TOOL_AGENT_EVAL_MODEL` 提供写入报告的模型标识。现场运行和回放运行都需要模型；缺少模型配置时退出码为 3，不写官方报告，不更新 `runs/LATEST`。密钥只来自环境变量，不写入仓库、报告和轨迹。
 
@@ -196,7 +243,9 @@ v1 的题目按顺序逐题执行，不并行，以免同时压向同一公开�
 
 ### 5.3 通过条件
 
-应计算字段是 `answer_fields` 里类型为 `integer` 或 `number`、且字段名不是 `gold.extracted` 的键的那些字段。同一字段名若同时出现在 `gold.extracted` 与 `gold.answer`，两处的值必须相等；该字段是从页面抽回的原值，要写入最终答案，但不是应计算字段。`calculate` 只按十进制结果计分。`100*2` 与 `200*1` 的结果相同，都算一次成功计算。
+应计算字段只指 `answer_fields` 里 `computed` 为 `true` 的字段。省略 `computed` 等于 `false`。整数或小数字段不会因为类型就变成应计算字段。`ex-udhr-articles` 的 `article_count` 是整数且 `computed` 为 `false`，本题也不允许 `calculate`，因此正确的抽取、引用和最终答案可以通过，不必也不准调用 `calculate`。
+
+同一字段名若同时出现在 `gold.extracted` 与 `gold.answer`，两处的值必须相等，并且该字段的 `computed` 必须为 `false`。`computed` 为 `true` 的字段名不得出现在 `gold.extracted`。`calculate` 只按十进制结果计分。`100*2` 与 `200*1` 的结果相同，都算一次成功计算。
 
 一题通过，当且仅当下面全部成立：
 
@@ -216,10 +265,10 @@ v1 的题目按顺序逐题执行，不并行，以免同时压向同一公开�
 未通过时恰好一个 `failure_type`。判定按下面的顺序，命中即停止。顺序先看工具契约和抓取环境，再看有没有答案，然后看抽取、计算、引用，最后才是其余答错。
 
 1. `disallowed_calls > 0` → `disallowed_tool`。
-2. 至少一次 `fetch_url` 失败，且该题没有任何一次成功的 `fetch_url` → `tool_error`。详情为 `fetch_failed`；若失败来自回放缺快照或哈希不一致，详情为 `incomplete_snapshot`。
+2. 至少一次 `fetch_url` 的 `error` 属于环境失败，且该题没有任何一次成功的 `fetch_url` → `tool_error`。这些环境失败里若有 `snapshot_missing` 或 `snapshot_mismatch`，详情为 `incomplete_snapshot`，否则为 `fetch_failed`。`invalid_arguments` 与 `url_not_allowed` 不参与本步，也不能单独造成 `tool_error`。
 3. 没有结构合法的 `final` → `no_answer`。若该题超时，详情为 `timeout`；否则若曾经提交过无法通过结构校验的 `final`，详情为 `schema_invalid`。
 4. `gold.extracted` 存在、`extracted_complete` 为 `false`、且 `value_score` 低于阈值 → `extraction_miss`。
-5. 同时满足以下三点时，才在本步判定计算：`calculate` 属于 `require_tools`，`extracted_complete` 为 `true`，且至少一个应计算字段的最终值与 `gold` 不相等。若这些不相等的应计算字段中，存在一个字段没有任何成功 `calculate` 的 `result` 等于它的 `gold`，则类型为 `calculation_error`。一次成功的 `calculate` 都没有时，详情为 `no_calculate_call`，否则为 `bad_calculate_result`。若每个不相等的应计算字段其实都已有一次计算结果等于 `gold`，本步不命中，继续向下判断。
+5. 本节里「与 `gold` 不相等」指该字段没有通过本题 `scoring` 的比较。同时满足以下三点时，才在本步判定计算：`calculate` 属于 `require_tools`，`extracted_complete` 为 `true`，且至少一个应计算字段的最终值与 `gold` 不相等。若这些不相等的应计算字段中，存在一个字段没有任何成功 `calculate` 的 `result` 等于它的 `gold`，则类型为 `calculation_error`。一次成功的 `calculate` 都没有时，详情为 `no_calculate_call`，否则为 `bad_calculate_result`。若每个不相等的应计算字段其实都已有一次计算结果等于 `gold`，本步不命中，继续向下判断。没有应计算字段时，本步不命中。
 6. `value_score` 达到阈值且引用不成立 → `missing_citation`。若模型提交过引用但证据不在文本中，详情为 `evidence_not_in_source`。
 7. 其余 → `wrong_answer`。详情按下面的顺序选取，都不符合则为 `null`。每个与 `gold` 不相等的应计算字段都有一次成功 `calculate` 结果等于该字段的 `gold`，且至少有一个这样的字段：`final_field_mismatch`。否则若规定工具没有全部成功调用：`missing_required_tool`。
 
@@ -232,7 +281,7 @@ v1 的题目按顺序逐题执行，不并行，以免同时压向同一公开�
 | 信号 | 含义 |
 | --- | --- |
 | `disallowed_calls` | 不允许的工具调用次数 |
-| `fetch_errors` | 失败的 `fetch_url` 次数 |
+| `fetch_errors` | `fetch_url` 环境失败的次数。参数错误不计入 |
 | `timeout` | 是否因 120 秒结束 |
 | `extracted_complete` | `true`、`false` 或 `null` |
 | `citation_ok` | 引用是否成立 |
@@ -243,7 +292,7 @@ v1 的题目按顺序逐题执行，不并行，以免同时压向同一公开�
 
 字段、评分方法和加载器拒绝条件以 `docs/EVAL_SPEC.md` 为准。这里固定产品要求：
 
-- 每题有 `id`、`question`、`allowed_tools`、`gold`、`scoring`
+- 每题有 `id`、`question`、`allowed_tools`、`gold`、`scoring`，以及带 `computed` 的 `answer_fields`
 - `gold.answer` 始终存在。`scoring.method` 为 `rubric_checklist` 时，检查项就是该题的评分细则，期望值取自 `gold.answer`
 - 智能体在作答时看不到 `gold` 与 `scoring`
 - 冻结集文件一旦被完整官方报告引用，该版本字节不再修改；`report.json` 记录套件文件的 SHA-256
@@ -266,16 +315,18 @@ python -m tool_agent_eval.runner --suite eval/frozen/v1.0.0.yaml
 这是唯一评测入口。对比和回放是同一入口的参数，不是第二个程序。命令实现之后，README 补上这一条命令，以及 `TOOL_AGENT_EVAL_MODEL` 和适配器密钥的配置方式，不另写第二套用法。
 
 - `--baseline runs/<run_id>/report.json`：指定对比对象
-- `--replay <run_id>`：`fetch_url` 只读该次运行保存在本地的快照，不访问网络。未同时给出 `--baseline` 时，对比对象就是被回放的那次运行
-- 调试时可加单题过滤。只要使用单题过滤，该次就是非官方运行
+- `--replay <run_id>`：不访问网络。`fetch_url` 只读该次运行所指向的预抓取快照。未同时给出 `--baseline` 时，对比对象就是被回放的那次运行。要得到可归因对比，就这样调用，不要再给一个不同的 `--baseline`
+- 调试时可加单题过滤
 
-无参数的官方运行在 `runs/LATEST` 指向同套件字节的完整报告时自动对比；没有可对比对象时，报告里的对比状态为 `no_previous_run`。
+官方运行必须同时满足：套件路径是 `eval/frozen/v<version>.yaml`，`frozen` 为 `true`，命令行没有单题过滤，且每一题都执行。套件文件本身校验失败时退出码为 2，不写报告。路径、`frozen` 或单题过滤不满足官方条件，但套件文件校验已经通过时，不拒绝进程：照常跑完，报告写 `official: false`，退出码仍按本节的 0 或 3，不更新 `runs/LATEST`，并使用第 7.4 节的非官方句子。开发集属于这一种。
+
+无参数的官方运行在 `runs/LATEST` 指向同套件字节的完整报告时自动对比；没有可对比对象时，报告里的对比状态为 `no_previous_run`。这次自动对比若本次是 live 抓取，`invalid_reason` 为 `live_network`，不能当作可归因对比。
 
 退出码：
 
 | 码 | 含义 |
 | --- | --- |
-| 0 | 每题都有结果，报告已写完。成功率低也使用 0 |
+| 0 | 每题都有结果，报告已写完。成功率低，或该次是 `official: false`，也使用 0 |
 | 2 | 套件校验失败，不写报告 |
 | 3 | 配置或运行器错误，例如缺少模型环境变量。不更新 `runs/LATEST` |
 
@@ -294,17 +345,27 @@ runs/<run_id>/manifest.json
 runs/<run_id>/snapshots/<content_hash>
 ```
 
-`manifest.json` 列出每个保存字节的 `requested_url`、`final_url`、`content_hash`、`byte_length`、`truncated`。快照正文留在产生报告的环境里，供同一次工作中的 `--replay` 使用，不提交进 git。`report.json` 记录哈希与不超过 400 字的证据引文，不嵌入页面正文。
+在该题的模型循环之前，运行器自己预抓取本题每一个 `source_urls`，每个 URL 一次。预抓取不占 8 步，也不计入 120 秒。失败的预抓取同样写入 manifest，记下 `ok: false` 与环境 `error`，不写正文。成功的预抓取把字节放进 `snapshots/<content_hash>`。
+
+同一题、同一 `requested_url` 只有这一条预抓取记录。模型再次调用 `fetch_url` 时返回同一条，不新抓，也不另存一份快照。同一 URL 出现在不同题目里时，各题各有一条记录；正文哈希相同时可以共用同一个 `snapshots/<content_hash>` 文件。
+
+`manifest.json` 的每条记录包含 `item_id`、`requested_url`、`ok`、`error`、`final_url`、`content_hash`、`byte_length`、`truncated`。`content_hash` 在失败时为 `null`。快照正文留在产生预抓取的那次运行目录里，不提交进 git。`report.json` 记录哈希与不超过 400 字的证据引文，不嵌入页面正文。
+
+每次运行都在报告里写 `snapshot_source_run_id`：
+
+- live 运行的 `snapshot_source_run_id` 等于自己的 `run_id`，`replay_of` 为 `null`
+- `--replay <run_id>` 不访问网络。它的 `replay_of` 是命令行上的那次运行。它的 `snapshot_source_run_id` 抄被回放运行报告里的 `snapshot_source_run_id`，因此链式回放仍然读到最初那次 live 预抓取的正文
+- 回放运行自己可以不复制正文。它的 `manifest.json` 抄来源记录，并写明 `snapshot_source_run_id`。下一次再回放这次运行时，按这个字段找到正文目录
+
+回放时，某题的某个 `source_urls` 在来源 manifest 里没有记录，或成功记录的正文丢失，则模型的 `fetch_url` 得到 `snapshot_missing`。正文哈希与记录不一致时得到 `snapshot_mismatch`。已记录的环境失败按原 `error` 返回，用来复现「当时没有取到页面」，这不是快照缺失。
 
 实现必须忽略 `runs/*/snapshots/` 与 `.env`。提交进 git 的评测证据是官方运行的 `report.json`、`report.md`，以及 `docs/ITERATION_LOG.md`。
 
 `runs/LATEST` 是一行 `run_id`。只有 `official: true` 且 `complete: true` 的运行在报告写完后更新它。
 
-回放时，请求 URL 在基线快照中找不到，或字节哈希与基线 `report.json` 不一致，则该次 `fetch_url` 失败，`error` 为 `snapshot_missing` 或 `snapshot_mismatch`。回放不重新下载公开页面，因此页面后来被修改不会改变这一次的输入。
-
 ### 7.3 `report.json`
 
-下面是格式样例，说明字段。其中的题量、得分、哈希和 `run_id` 只展示形状，不是某次真实运行，也不能写入迭代记录。`items` 在真实报告中每题一条。
+下面是格式样例，说明字段。`suite_id`、版本、题量、得分、哈希、`run_id` 和模型名都是占位符，不是某次真实运行，也不能写入迭代记录。`items` 在真实报告中每题一条。样例里的 `mode` 是 `replay`，且 `replay_of` 与 `baseline_run_id` 相同，所以 `agent_delta_valid` 才能为 `true`。
 
 ```json
 {
@@ -316,11 +377,12 @@ runs/<run_id>/snapshots/<content_hash>
   "run_id": "20270108T010203Z-1.0.0-a1b2c3d4",
   "mode": "replay",
   "replay_of": "20270107T080000Z-1.0.0-00112233",
+  "snapshot_source_run_id": "20270107T080000Z-1.0.0-00112233",
   "started_at": "2027-01-08T01:02:03Z",
   "finished_at": "2027-01-08T01:20:00Z",
   "model": "adapter-model-id",
   "temperature": 0,
-  "limits": {"max_steps": 8, "item_timeout_s": 120, "fetch_timeout_s": 20},
+  "limits": {"max_steps": 8, "item_timeout_s": 120, "fetch_timeout_s": 20, "max_body_bytes": 2000000, "model_text_chars": 32000},
   "n_total": 20,
   "n_passed": 15,
   "n_failed": 5,
@@ -374,15 +436,26 @@ runs/<run_id>/snapshots/<content_hash>
 | --- | --- |
 | `no_previous_run` | 没有基线报告 |
 | `compared` | 找到基线，且套件版本与 `suite_sha256` 都相同 |
-| `suite_version_mismatch` | 找到基线，但版本或套件哈希不同 |
+| `suite_version_mismatch` | 找到基线，但版本字符串或套件哈希不同。这两种情况共用这一个 `status`，再用下面的 `invalid_reason` 区分，不另设状态 |
 
 `agent_delta_valid` 仅在下列条件全部成立时为 `true`：
 
 - `status` 为 `compared`
 - 本次 `mode` 为 `replay`，且 `replay_of` 等于 `baseline_run_id`
-- 本次每一次 `fetch_url` 都命中该基线快照且哈希一致
+- `snapshot_source_run_id` 能找到预抓取正文
+- 套件里每题的每个 `source_urls` 在来源 manifest 里都有恰好一条记录
+- 没有发生 `snapshot_missing` 或 `snapshot_mismatch`
 
-否则为 `false`，并由 `invalid_reason` 说明：`live_network`（两次都是现场抓取或本次是现场抓取）、`incomplete_snapshot`、`suite_version_mismatch`、`suite_hash_mismatch`。没有基线时 `invalid_reason` 为 `null`。
+记录在案的环境失败（例如当时的 `timeout`）不破坏上面最后一条。`agent_delta_valid` 为 `true` 时 `invalid_reason` 为 `null`。否则按下面的顺序只取第一条：
+
+1. 没有基线：`status` 为 `no_previous_run`，`invalid_reason` 为 `null`。
+2. 版本字符串不同：`invalid_reason` 为 `suite_version_mismatch`。
+3. 版本字符串相同但套件哈希不同：`invalid_reason` 为 `suite_hash_mismatch`。
+4. 本次 `mode` 为 `live`：`invalid_reason` 为 `live_network`。这只表示本次是 live 抓取。
+5. 本次是 `replay`，但 `replay_of` 不等于 `baseline_run_id`：`invalid_reason` 为 `replay_baseline_mismatch`。
+6. 其余快照不完整：`invalid_reason` 为 `incomplete_snapshot`。
+
+`invalid_reason` 只使用 `null`、`live_network`、`replay_baseline_mismatch`、`incomplete_snapshot`、`suite_version_mismatch`、`suite_hash_mismatch`。
 
 `success_rate_delta` = 本次成功率减基线成功率，只在 `status` 为 `compared` 时填写，否则为 `null`。套件不一致时不计算差值，`newly_passed` 与 `newly_failed` 为空数组。套件一致时，`newly_passed` 是基线未通过且本次通过的题号，`newly_failed` 相反。`taxonomy_delta` 七个键齐全，值为本次计数减基线计数；无法对比时每个值为 `null`。
 
@@ -392,34 +465,36 @@ runs/<run_id>/snapshots/<content_hash>
 
 报告使用下面的标题和句子。文案若要改字，先改本节。
 
+样例里的套件名、题量和得分都是占位符。模式是 `replay`，对比节才能使用可归因句子。`live` 运行不得使用那一句。
+
 ```markdown
 # 评测报告
 
-- 套件：frozen-v1 1.0.0
+- 套件：{suite_id} {suite_version}
 - 运行：{run_id}
-- 模式：live
+- 模式：replay
 - 模型：{model}
 - 官方运行：是
 
 ## 成功率
 
-15/20（0.75）
+{n_passed}/{n_total}（{success_rate}）
 
 ## 平均分
 
-0.8
+{mean_value_score}
 
 ## 失败类型
 
 | 失败类型 | 题数 |
 | --- | ---: |
-| 没有可评分的最终答案（no_answer） | 1 |
-| 公开页面或 API 没有取到（tool_error） | 0 |
-| 调用了本题不允许的工具（disallowed_tool） | 0 |
-| 页面已取到，输入字段没抽对（extraction_miss） | 2 |
-| 输入抽对了，计算结果不对（calculation_error） | 1 |
-| 答案值通过，引用不成立（missing_citation） | 0 |
-| 其余答错或未走完规定工具（wrong_answer） | 1 |
+| 没有可评分的最终答案（no_answer） | {count} |
+| 公开页面或 API 没有取到（tool_error） | {count} |
+| 调用了本题不允许的工具（disallowed_tool） | {count} |
+| 页面已取到，输入字段没抽对（extraction_miss） | {count} |
+| 输入抽对了，计算结果不对（calculation_error） | {count} |
+| 答案值通过，引用不成立（missing_citation） | {count} |
+| 其余答错或未走完规定工具（wrong_answer） | {count} |
 
 ## 与上一次运行对比
 
@@ -438,6 +513,7 @@ runs/<run_id>/snapshots/<content_hash>
 | `no_previous_run` | 没有上一次官方运行。 |
 | `agent_delta_valid` 为 `true` | 这次对比可以归因于智能体改动：套件版本相同，并且本次抓取回放了基线快照。 |
 | `live_network` | 这次对比不能归因于智能体改动，因为本次是 live 抓取。 |
+| `replay_baseline_mismatch` | 这次回放的不是对比基线那一次运行，不把分数差归因于智能体。 |
 | `suite_version_mismatch` | 套件版本不同，不计算成功率差值。 |
 | `suite_hash_mismatch` | 套件版本号相同但文件内容已变，不计算成功率差值。 |
 | `incomplete_snapshot` | 回放快照不完整，不把分数差归因于智能体。 |
@@ -519,7 +595,7 @@ flowchart LR
   report --> log[迭代记录]
 ```
 
-评分器读取 `gold`。智能体循环不读取 `gold`。评分器是纯函数：输入为题目、最终字段、工具轨迹，输出为得分、是否通过、失败类型和信号；评分时不访问网络、不调用模型。
+评分器读取 `gold`。智能体循环不读取 `gold`。评分器是纯函数：输入为题目、最终字段、工具轨迹，输出为得分、是否通过、失败类型和信号；评分时不访问网络、不调用模型。运行器在模型循环之前预抓取该题全部 `source_urls` 并写入快照；模型的 `fetch_url` 只读取这条记录。
 
 建议模块划分，实现时保持这个边界即可：
 
@@ -539,12 +615,12 @@ M1 用固定轨迹夹具覆盖「通过」以及全部 7 个失败类型。夹�
 
 下列条目在硬截止前全部成立。证据是测试名称或官方 `report.json` 的路径，写在 `docs/ITERATION_LOG.md` 末尾的「验收」节。
 
-1. 工具只有 `fetch_url`、`extract_fields`、`calculate`、`cite`，行为符合第 4 节。
+1. 工具只有 `fetch_url`、`extract_fields`、`calculate`、`cite`，行为符合第 4 节，并包含第 4.1 节的 HTML 表格夹具。
 2. `eval/frozen/v1.0.0.yaml` 通过加载器，题量在 12–20，目标 20。每题含第 6 节要求的字段，且题干不含 `gold`。
 3. 系统提示与每题用户消息不含 `gold`，也不按题号分支。
 4. 命令 `python -m tool_agent_eval.runner --suite eval/frozen/v1.0.0.yaml` 写出 `report.json` 与 `report.md`，其中有总成功率、七类失败计数，以及 `comparison`。首次运行为 `no_previous_run`。
 5. 评分器夹具在不访问网络、不调用模型时，覆盖通过和 7 类失败，结果与第 5 节的手算判定一致。
-6. 至少一条 `baseline`，以及一条 `agent_change` 且 `agent_delta_valid` 为 `true`。两条的 `suite_sha256` 相同，后一条的 `mode` 为 `replay`。
+6. 至少一条 `baseline`，以及一条 `agent_change` 且 `agent_delta_valid` 为 `true`。两条的 `suite_sha256` 相同。后一条的 `mode` 为 `replay`，`replay_of` 等于基线 `run_id`，`snapshot_source_run_id` 指向该基线，且基线 manifest 含每题全部 `source_urls`。
 7. 报告中的中文标题和对比句与第 7.4 节一致。
 8. 仓库中的官方证据不包含页面快照正文和密钥。
 9. 验收过程没有访谈、试玩或人工打分环节。结论来自上述报告和夹具。
@@ -557,11 +633,11 @@ M1 用固定轨迹夹具覆盖「通过」以及全部 7 个失败类型。夹�
 | 里程碑 | 日期 | 完成定义 |
 | --- | --- | --- |
 | M0 需求入仓 | 2026-12-02 | `README.md`、`docs/REQUIREMENTS.md`、`docs/EVAL_SPEC.md`、`docs/ROLES.md` 进入默认分支 |
-| M1 工具与评分器 | 2026-12-09 | 四个工具可用；评分器夹具覆盖通过和 7 类失败；夹具不访问网络、不调用模型 |
+| M1 工具与评分器 | 2026-12-09 | 四个工具可用；评分器夹具覆盖通过和 7 类失败；HTML 表格夹具证明相邻单元格不会粘成 `6378.1376356.752`；夹具不访问网络、不调用模型 |
 | M2 智能体回路 | 2026-12-16 | 开发集至少 2 题在 live 模式下跑完并得到结构合法的 `final`。此时冻结集可以尚未写满 |
 | M3 冻结 v1 | 2026-12-23 | `eval/frozen/v1.0.0.yaml` 通过加载器。题量 20；若使用预批准收缩，则不少于 12，并在记录中写明。`gold` 已于冻结日重开来源核对 |
 | M4 一条命令与报告 | 2026-12-30 | 第 7.1 节的命令对冻结集写出两份报告。尚无历史时，对比状态为 `no_previous_run`，并使用锁定句子 |
-| M5 基线与一次迭代 | 2027-01-08 | 一次完整 live 官方运行成为基线；一次智能体改动用 `--replay` 回放该基线快照；迭代记录中有对应的 `baseline` 与可归因 `agent_change` |
+| M5 基线与一次迭代 | 2027-01-08 | 一次完整 live 官方运行成为基线，其 manifest 含每题全部 `source_urls`（含失败记录）；一次智能体改动用 `--replay <该基线>` 回放，且 `replay_of` 等于该基线；迭代记录中有对应的 `baseline` 与可归因 `agent_change` |
 | M6 验收 | 2027-01-14 18:00 | 第 10 节每条都在迭代记录的「验收」节对应到报告路径或测试名。硬截止 2027-01-15 12:00 |
 
 M4 完成时，`report.md` 就是 v1 的阅读界面。前端页面不是任一里程碑的完成条件。分工见 `docs/ROLES.md`。

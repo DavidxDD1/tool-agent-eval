@@ -34,10 +34,10 @@ eval/frozen/v1.0.0.yaml
 | `question` | string | 是 | 给智能体的问题，长度 1–2000。写明要交回的事实，以及哪些数必须经 `calculate` 得到 |
 | `source_urls` | string[] | 是 | 1–4 个 URL，套件内该题唯一 |
 | `allowed_tools` | string[] | 是 | `fetch_url`、`extract_fields`、`calculate`、`cite` 的非空子集，顺序不限，不得重复。必须包含 `fetch_url`、`extract_fields`、`cite` |
-| `answer_fields` | object[] | 是 | 1–8 个字段，见下表。名称在题内唯一 |
+| `answer_fields` | object[] | 是 | 1–8 个字段，见下表。名称在题内唯一。应计算字段只由 `computed: true` 标出 |
 | `gold` | object | 是 | 只给评分器。含 `answer`，计算题还含 `extracted` |
 | `scoring` | object | 是 | 见第 3 节 |
-| `require_tools` | string[] | 是 | `allowed_tools` 的子集。`fetch_url`、`extract_fields`、`cite` 必须在其中。需要算术时包含 `calculate` |
+| `require_tools` | string[] | 是 | `allowed_tools` 的子集。`fetch_url`、`extract_fields`、`cite` 必须在其中。任一答案字段 `computed` 为 `true` 时必须包含 `calculate`；包含 `calculate` 时至少有一个 `computed: true` 的字段 |
 | `min_citations` | integer | 否 | 默认 `1`，范围 1–8 |
 | `notes` | string | 否 | 出题备注，最长 2000。不进入智能体上下文 |
 
@@ -47,6 +47,7 @@ eval/frozen/v1.0.0.yaml
 | --- | --- | --- | --- |
 | `name` | string | 是 | 匹配 `^[a-z][a-z0-9_]{0,63}$` |
 | `type` | string | 是 | `string`、`integer`、`number` 之一 |
+| `computed` | boolean | 否 | 默认 `false`。`true` 才是应计算字段。整数或 `number` 不会仅因类型成为应计算字段 |
 | `description` | string | 是 | 长度 1–200。说明字段含义和单位，不写标准答案 |
 
 `gold`：
@@ -70,7 +71,7 @@ eval/frozen/v1.0.0.yaml
 - 长度不超过 500
 - 查询字符串允许出现，因为公开 API 需要它
 
-智能体可见内容只有该题的 `question`、`source_urls`、`allowed_tools`、`answer_fields`。`id`、`gold`、`scoring`、`require_tools`、`min_citations`、`notes`、`example` 都不放入模型上下文。运行器从套件对象取这些可见字段，不读取 `docs/`。
+智能体可见内容只有该题的 `question`、`source_urls`、`allowed_tools`、`answer_fields`（含 `name`、`type`、`description`、`computed`）。`id`、`gold`、`scoring`、`require_tools`、`min_citations`、`notes`、`example` 都不放入模型上下文。运行器从套件对象取这些可见字段，不读取 `docs/`。省略的 `computed` 以 `false` 写入用户消息。
 
 ### 答案泄露检查
 
@@ -107,7 +108,7 @@ abs(a - e) <= absolute + relative * abs(e)
 | `exact_match` | 全部答案字段都相等时为 1，否则为 0 | 无 |
 | `field_set` | 相等字段数 / 答案字段数 | 无 |
 | `numeric_tolerance` | 落入容差的数值字段数 / 答案字段数。每个答案字段的类型必须是 `integer` 或 `number` | 可选 `absolute`、`relative`，十进制字符串 |
-| `rubric_checklist` | 通过的检查项数 / 检查项数 | 必填 `checks`，长度 1–8，与答案字段一一对应或为其子集 |
+| `rubric_checklist` | 通过的检查项数 / 检查项数 | 必填 `checks`，长度 1–8，且必须覆盖每一个答案字段 |
 
 `checks` 的每个元素：
 
@@ -119,9 +120,9 @@ abs(a - e) <= absolute + relative * abs(e)
 | `absolute` | string | 否 | 仅 `numeric_tolerance`。默认 `"0"` |
 | `relative` | string | 否 | 仅 `numeric_tolerance`。默认 `"0"` |
 
-检查项的期望值一律取 `gold.answer[field]`，不在 `checks` 里再写一份。`op` 为 `eq` 时按字段类型做字符串相等或数值相等。`op` 为 `numeric_tolerance` 时字段类型必须是 `integer` 或 `number`，并使用该检查项的容差。同一 `field` 至多出现在一个检查项中。`rubric_checklist` 的 `checks` 必须覆盖每一个答案字段。
+检查项的期望值一律取 `gold.answer[field]`，不在 `checks` 里再写一份。`op` 为 `eq` 时按字段类型做字符串相等或数值相等。`op` 为 `numeric_tolerance` 时字段类型必须是 `integer` 或 `number`，并使用该检查项自己的 `absolute` 与 `relative`。同一 `field` 至多出现在一个检查项中。`checks` 的 `field` 集合必须等于本题全部答案字段，不能只覆盖子集。
 
-`numeric_tolerance` 方法下，每个答案字段都使用套件级 `absolute` 与 `relative`。v1 不在该方法上再拆每字段容差；需要不同容差时改用 `rubric_checklist`。
+`numeric_tolerance` 方法的 `absolute` 与 `relative` 写在该题的 `scoring` 上，对该题每一个答案字段生效。它们不是套件级字段。v1 不在该方法上再拆每字段容差；同一题里的字段需要不同容差时改用 `rubric_checklist`。
 
 通过条件、引用检查和失败类型的命中顺序不在这里重复，见 `docs/REQUIREMENTS.md` 第 5 节和第 7 节。
 
@@ -133,7 +134,10 @@ abs(a - e) <= absolute + relative * abs(e)
 - 枚举、正则、长度、URL 规则或「答案泄露检查」不通过
 - `gold.answer` 的键与 `answer_fields` 不一致，或值不符合字段类型
 - `require_tools` 含 `calculate` 但缺少 `gold.extracted`，或 `gold.extracted` 为空对象
-- 同一字段名出现在 `gold.extracted` 与 `gold.answer` 时，两处的值按该字段类型不相等。应计算字段的定义见 `docs/REQUIREMENTS.md` 第 5.3 节
+- 任一答案字段 `computed` 为 `true`，但 `require_tools` 或 `allowed_tools` 不含 `calculate`
+- `require_tools` 含 `calculate`，但没有任何 `computed: true` 的答案字段
+- `computed: true` 的字段名出现在 `gold.extracted` 中
+- 同一字段名出现在 `gold.extracted` 与 `gold.answer` 时，该字段 `computed` 不是 `false`，或两处的值按该字段类型不相等。应计算字段的定义见 `docs/REQUIREMENTS.md` 第 5.3 节
 - `require_tools` 不是 `allowed_tools` 的子集
 - `scoring.method` 与附加字段不匹配，或 `pass_threshold` 超出 0–1
 - 冻结文件的 `frozen` 不是 `true`，`version` 与文件名不一致，`id` 不是 `frozen-v1`
@@ -141,7 +145,7 @@ abs(a - e) <= absolute + relative * abs(e)
 - 开发集 `frozen` 为 `true`，或合计题量大于 5
 - 同一套件中 `id` 重复
 
-官方运行另外拒绝：路径不在 `eval/frozen/` 下、命令行带了单题过滤、或套件 `frozen` 为 `false`。这些运行若仍写出报告，必须带 `official: false`，且不得更新 `runs/LATEST`。单题过滤只用于调试。
+套件校验失败时退出码为 2，不写报告。校验已经通过，但不同时满足「路径为 `eval/frozen/v<version>.yaml`、`frozen` 为 `true`、没有单题过滤、每一题都执行」时，不拒绝进程：照常跑完，`official` 为 `false`，退出码按运行结果取 0 或 3，不更新 `runs/LATEST`。开发集和单题过滤都属于这一种。这条与 `docs/REQUIREMENTS.md` 第 7.1 节是同一条规则。
 
 ## 5. 示例题
 
@@ -173,7 +177,7 @@ scoring:
   case_sensitive: true
 require_tools: [fetch_url, extract_fields, cite]
 min_citations: 1
-notes: 页面含 “404 (Not Found)” 与状态码表中的 Not Found。核对日 2026-11-30。
+notes: 页面含 “404 (Not Found)” 与状态码表中的 Not Found。核对日 2026-11-30。该页很长；抄进冻结集前须确认 reason phrase 落在送给模型的 text 前缀内，规则见 REQUIREMENTS 第 4.1 节。
 ```
 
 ### 5.2 `ex-udhr-articles`
@@ -190,6 +194,7 @@ allowed_tools: [fetch_url, extract_fields, cite]
 answer_fields:
   - name: article_count
     type: integer
+    computed: false
     description: 宣言正文的条款总数，只写整数。
   - name: proclaimed_on
     type: string
@@ -206,6 +211,8 @@ require_tools: [fetch_url, extract_fields, cite]
 min_citations: 1
 notes: 页面有 Article 1 至 Article 30，并通过句 “10 December 1948”。核对日 2026-11-30。
 ```
+
+`article_count` 虽是整数，但 `computed` 为 `false`，`require_tools` 也不含 `calculate`。通过条件 6 因为没有应计算字段而成立。模型成功抓取该 URL、抽出 `30` 与 `10 December 1948`、完成至少一条引用、交回与 `gold.answer` 一致的最终字段，并且没有调用允许名单以外的工具时，本题通过。调用 `calculate` 会变成 `disallowed_tool`，那是另一次失败，不是这道题的必经步骤。
 
 ### 5.3 `ex-si-light-2s`
 
@@ -224,6 +231,7 @@ answer_fields:
     description: 真空光速的 SI 定义值，单位米每秒，只写整数。
   - name: distance_2s_m
     type: integer
+    computed: true
     description: 光在真空中 2 秒传播的距离，单位米，只写整数。
 gold:
   extracted:
@@ -239,7 +247,7 @@ min_citations: 1
 notes: NIST SP 330 将 c 写作 299 792 458 m/s。299792458 × 2 = 599584916。核对日 2026-11-30。
 ```
 
-页面上的千分位空格由 `extract_fields` 的数值规则处理，见需求文档中的工具说明。`gold` 写连续数字。`c_m_per_s` 同时出现在 `gold.extracted` 与 `gold.answer`，它是抽回的原值；`distance_2s_m` 只出现在 `gold.answer`，它是应计算字段，最终值必须与一次成功的 `calculate` 结果相等。
+页面上的千分位空格由 `extract_fields` 的数值规则处理，见需求文档中的工具说明。`gold` 写连续数字。`c_m_per_s` 的 `computed` 默认为 `false`，并同时出现在 `gold.extracted` 与 `gold.answer`，它是抽回的原值。`distance_2s_m` 标了 `computed: true`，才是应计算字段，最终值必须与一次成功的 `calculate` 结果相等。
 
 ### 5.4 `ex-earth-diameter`
 
@@ -255,6 +263,7 @@ allowed_tools: [fetch_url, extract_fields, calculate, cite]
 answer_fields:
   - name: equatorial_diameter_km
     type: number
+    computed: true
     description: 由赤道半径乘以 2 得到的赤道直径，单位千米。
 gold:
   extracted:
@@ -271,7 +280,7 @@ min_citations: 1
 notes: 事实表 Equatorial radius (km) 为 6378.137。直径 = 12756.274。核对日 2026-11-30。冻结前须重开页面；若表值变了，升高套件版本并改 gold。
 ```
 
-`absolute` 为 `0.001` 时，`12756.274` 通过，把 `6378` 乘 2 得到的 `12756` 不通过。
+`absolute` 与 `relative` 写在本题的 `scoring` 上。`absolute` 为 `0.001` 时，`12756.274` 通过，把 `6378` 乘 2 得到的 `12756` 不通过。HTML 转文本必须把相邻单元格分开，规则和夹具见 `docs/REQUIREMENTS.md` 第 4.1 节。
 
 ### 5.5 `ex-nobel-1921-physics`
 
@@ -293,6 +302,7 @@ answer_fields:
     description: 该条记录 dateAwarded 的原文。
   - name: half_prize_sek
     type: number
+    computed: true
     description: prizeAmount 的一半，单位为瑞典克朗。
 gold:
   extracted:
@@ -329,7 +339,7 @@ notes: 2026-11-30 的 API 正文中，knownName.en 为 Albert Einstein，dateAwa
 | 示例 id | 方法 | 工具 | 要看住的点 |
 | --- | --- | --- | --- |
 | `ex-rfc9110-404` | `exact_match` | 抓取、抽取、引用 | 英文字符串大小写敏感，得分只有 0 或 1 |
-| `ex-udhr-articles` | `field_set` | 抓取、抽取、引用 | 两个字段，部分正确时得分为 0.5，阈值 1 仍判失败 |
+| `ex-udhr-articles` | `field_set` | 抓取、抽取、引用 | `article_count` 不是应计算字段；正确抽取和引用即可通过。部分正确时得分为 0.5，阈值 1 仍判失败 |
 | `ex-si-light-2s` | `exact_match` | 四个工具 | 页面带千分位空格；距离是抽取值乘以题干给出的 2 |
 | `ex-earth-diameter` | `numeric_tolerance` | 四个工具 | 同一页有邻近数字；容差 0.001 千米 |
 | `ex-nobel-1921-physics` | `rubric_checklist` | 四个工具 | 公开 JSON API；三个检查项；日期字段不是奖项年份 |
