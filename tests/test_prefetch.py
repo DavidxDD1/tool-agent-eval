@@ -760,6 +760,121 @@ def test_https_transport_socket_timeouts_are_timeout(where):
     assert rec.error == "timeout"
 
 
+# P1: a server-controlled Location or a start URL that cannot form a valid
+# request line must become a failure record, never an exception (§7.2: failed
+# prefetches are written to the manifest too).
+@pytest.mark.parametrize(
+    "kind, value, code",
+    [
+        ("location", "https://[data.example.org/x", "redirect_rejected"),  # unclosed bracket host
+        ("location", "https://[::1/x", "redirect_rejected"),
+        ("location", "//[oops/x", "redirect_rejected"),
+        ("location", "/a b", "redirect_rejected"),  # unescaped space
+        ("location", f"https://{HOST}/a b", "redirect_rejected"),
+        ("location", "/café", "redirect_rejected"),  # non-ASCII path (UTF-8 on the wire)
+        ("location", "/数据?q=1", "redirect_rejected"),
+        ("location", "/page?q=ü", "redirect_rejected"),
+        ("start", f"https://{HOST}/a b", "address_rejected"),
+        ("start", f"https://{HOST}/ü", "address_rejected"),
+        ("start", f"https://{HOST}/数据?q=1", "address_rejected"),
+        ("start", f"https://{HOST}/?q=ü", "address_rejected"),
+        ("start", f"https://{HOST}/a\x7fb", "address_rejected"),
+        ("start", "https://data example.org/", "address_rejected"),
+        ("start", "https://[data.example.org/x", "address_rejected"),
+        ("request", {"target": "/a b"}, None),  # transport guard: request building
+        ("request", {"target": "/ü"}, None),
+        ("request", {"host": "data example.org"}, None),
+    ],
+)
+def test_malformed_url_or_location_is_failure_record_not_exception(kind, value, code):
+    if kind == "request":
+        t, tls, *_ = transport_with(http_bytes("HTTP/1.1 200 OK", [("Content-Length", "0")]))
+        with pytest.raises(TransportError) as e:
+            t(make_request(**value))
+        assert e.value.stage == "request" and tls.closed is True
+        return
+
+    if kind == "location":
+        head = f"HTTP/1.1 302 Found\r\nLocation: {value}\r\nContent-Length: 0\r\n\r\n"
+        url, raw = URL, head.encode("utf-8")
+    else:
+        url, raw = value, http_bytes("HTTP/1.1 200 OK", [("Content-Length", "2")], b"hi")
+    t, tls, *_ = transport_with(raw)  # production HTTPSTransport over a fake socket
+    resolver = FakeResolver()
+    rec, body = prefetch("t-item", url, resolver=resolver, transport=t)
+    assert_failed((rec, body), code)
+    assert code in NETWORK_ERRORS
+    assert rec.requested_url == url
+    if kind == "location":
+        assert tls.sent.count(b" HTTP/1.1\r\n") == 1  # the bad hop is never requested
+        assert rec.final_url == URL
+    else:
+        assert tls.sent == b"" and resolver.calls == []
+
+
+# P2: socket timeouts bound one recv each. A server that drips one byte every
+# 0.4 s never trips a 1 s recv timeout, so the transport must enforce the
+# whole budget as an absolute deadline.
+class DripSock(FakeSock):
+    """Fake TLS socket: after ``fast`` instant bytes, every raw read takes
+    ``delay`` fake seconds and returns one byte; it raises ``TimeoutError``
+    only when the current socket timeout is shorter than ``delay``."""
+
+    def __init__(self, response, clock, delay, fast):
+        super().__init__(response)
+        self.clock, self.delay, self.fast = clock, delay, fast
+        self.timeout = None
+        self.pos = 0
+        self.raw_reads = 0
+
+    def settimeout(self, t):
+        super().settimeout(t)
+        self.timeout = t
+
+    def makefile(self, mode, buffering=None, **kw):
+        sock = self
+
+        class Drip(io.RawIOBase):
+            def readable(self):
+                return True
+
+            def readinto(self, b):
+                sock.raw_reads += 1
+                if sock.pos >= len(sock.response):
+                    return 0
+                if sock.pos < sock.fast:
+                    n = min(len(b), sock.fast - sock.pos)
+                else:
+                    if sock.timeout is not None and sock.timeout < sock.delay:
+                        sock.clock.now += sock.timeout
+                        raise TimeoutError("timed out")
+                    sock.clock.now += sock.delay
+                    n = 1
+                b[:n] = sock.response[sock.pos:sock.pos + n]
+                sock.pos += n
+                return n
+
+        return Drip() if buffering == 0 else io.BufferedReader(Drip())
+
+
+@pytest.mark.parametrize("phase", ["status-line", "body"])
+def test_https_transport_enforces_absolute_deadline_on_slow_drip(phase):
+    clock = FakeClock()
+    body = b"x" * 200
+    raw = http_bytes("HTTP/1.1 200 OK", [("Content-Length", str(len(body)))], body)
+    fast = 0 if phase == "status-line" else len(raw) - len(body)
+    drip = DripSock(raw, clock, delay=0.4, fast=fast)
+    t = HTTPSTransport(ssl_context=FakeContext(drip), connect=lambda addr, timeout: FakeSock(), clock=clock)
+
+    start, budget = clock.now, 1.0
+    rec, body_out = prefetch("t-item", URL, resolver=FakeResolver(), transport=t, clock=clock, timeout_s=budget)
+    elapsed = clock.now - start
+    assert_failed((rec, body_out), "timeout")
+    assert elapsed <= budget + 0.05, f"fetch ran {elapsed:.1f}s on a {budget}s budget"
+    assert drip.raw_reads < 10  # stopped early, did not read the whole drip
+    assert drip.closed is True
+
+
 def test_system_resolver_maps_dns_errors(monkeypatch):
     import socket
 

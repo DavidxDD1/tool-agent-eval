@@ -12,11 +12,17 @@ Network rules (§4.1, used only for prefetch):
 - At most 3 redirects; each hop must stay HTTPS on the originally requested
   host, otherwise ``redirect_rejected``.
 - URLs with user info, non-HTTPS URLs and IP-literal hosts are refused with
-  ``address_rejected`` (§4 gives no separate code for these). Any DNS answer
+  ``address_rejected`` (§4 gives no separate code for these), and so is a
+  start URL that cannot be parsed or cannot form a valid request line (space,
+  control or non-ASCII character in the path or query, space or control
+  character in the host). A redirect ``Location`` with the same problems is
+  ``redirect_rejected``; neither ever raises. Any DNS answer
   that contains a loopback, link-local, private or unspecified address is
   ``address_rejected`` too.
 - The whole fetch (DNS, connect, TLS, every redirect hop, body) must finish
-  within ``fetch_timeout_s``, otherwise ``timeout``.
+  within ``fetch_timeout_s``, otherwise ``timeout``. :class:`HTTPSTransport`
+  enforces this as an absolute deadline, not only as a per-``recv`` timeout,
+  so a server that drips bytes slowly cannot stretch it.
 - At most ``max_body_bytes`` bytes are kept; a longer body is cut to that
   prefix with ``truncated: true`` and is still a success.
 - Only a final HTTP 200 is a success, anything else is ``http_status``.
@@ -30,7 +36,9 @@ sockets. Production uses :func:`system_resolver` and :class:`HTTPSTransport`.
 from __future__ import annotations
 
 import http.client
+import io
 import ipaddress
+import re
 import socket
 import ssl
 import threading
@@ -64,7 +72,8 @@ class TransportTimeout(Exception):
 class TransportError(Exception):
     """Connect, TLS or read failure. Maps to ``network_error``.
 
-    ``stage`` is ``"connect"``, ``"tls"`` or ``"read"``; it is diagnostic only.
+    ``stage`` is ``"connect"``, ``"tls"``, ``"request"`` (the request line or
+    headers could not be built) or ``"read"``; it is diagnostic only.
     """
 
     def __init__(self, stage: str, detail: str = ""):
@@ -159,9 +168,15 @@ def _is_ip_literal(host: str) -> bool:
         return False
 
 
+# What http.client refuses in a request line (space, controls, DEL) or cannot
+# encode (non-ASCII). Hosts may be IDNs, so only the first set applies there.
+_BAD_TARGET_CHAR = re.compile(r"[^\x21-\x7e]")
+_BAD_HOST_CHAR = re.compile(r"[\x00-\x20\x7f]")
+
+
 def _check_url(url: str) -> _Target | None:
     """Parse ``url``; ``None`` unless it is HTTPS, without user info, with a
-    DNS host name (not an IP literal)."""
+    DNS host name (not an IP literal), and forms a valid request line."""
     try:
         parts = urlsplit(url)
         host = parts.hostname
@@ -172,9 +187,11 @@ def _check_url(url: str) -> _Target | None:
         return None
     if "@" in parts.netloc or parts.username is not None or parts.password is not None:
         return None
-    if not host or _is_ip_literal(host):
+    if not host or _is_ip_literal(host) or _BAD_HOST_CHAR.search(host):
         return None
     target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    if _BAD_TARGET_CHAR.search(target):
+        return None
     return _Target(host, port, target)
 
 
@@ -270,7 +287,10 @@ def prefetch(
             if response.status in REDIRECT_STATUSES and location is not None:
                 if redirects >= MAX_REDIRECTS:
                     raise _Fail("redirect_rejected")
-                nxt = urljoin(current, location.strip())
+                try:
+                    nxt = urljoin(current, location.strip())
+                except ValueError:  # e.g. an unclosed "[" host
+                    raise _Fail("redirect_rejected") from None
                 nxt_hop = _check_url(nxt)
                 if nxt_hop is None or nxt_hop.host != origin.host:
                     raise _Fail("redirect_rejected")
@@ -409,48 +429,111 @@ class HTTPSTransport:
             return self._ctx.wrap_socket(sock, server_hostname=req.host)
         except TimeoutError as e:
             raise TransportTimeout("tls") from e
-        except (ssl.SSLError, ssl.CertificateError, OSError) as e:
+        except (ssl.SSLError, ssl.CertificateError, OSError, ValueError) as e:
             raise TransportError("tls", str(e)) from e
 
     def _exchange(self, tls: socket.socket, req: Request, deadline: float) -> Response:
-        conn = http.client.HTTPSConnection(req.host, req.port, context=self._ctx)
-        conn.sock = tls  # already connected to a vetted IP; never reconnect
-        try:
+        def arm() -> None:
             tls.settimeout(self._left(deadline))
+
+        try:
+            conn = http.client.HTTPSConnection(req.host, req.port, context=self._ctx)
+            # Already connected to a vetted IP; never reconnect. Every send and
+            # raw read re-arms the timeout to the time left (see _DeadlineSocket).
+            conn.sock = _DeadlineSocket(tls, arm)
             conn.putrequest(req.method, req.target, skip_accept_encoding=True)
             conn.putheader("Accept-Encoding", "identity")
             for name, value in req.headers:
                 conn.putheader(name, value)
-            conn.endheaders()
-        except TimeoutError as e:
-            raise TransportTimeout("send") from e
-        except OSError as e:
-            raise TransportError("connect", f"send failed: {e}") from e
+        except (http.client.HTTPException, ValueError) as e:
+            # InvalidURL, UnicodeEncodeError, bad header value: no valid request.
+            raise TransportError("request", str(e)) from e
 
+        resp = None
         try:
-            tls.settimeout(self._left(deadline))
-            resp = conn.getresponse()
-            headers = tuple(resp.getheaders())
-            body = b""
-            if resp.status == 200:
-                chunks: list[bytes] = []
-                size = 0
-                while size < req.max_bytes:
-                    tls.settimeout(self._left(deadline))
-                    chunk = resp.read(min(self.CHUNK, req.max_bytes - size))
-                    if not chunk:
-                        # read(amt) reports a short Content-Length body as
-                        # plain EOF; treat it as the read failure it is.
-                        if resp.length:
-                            raise http.client.IncompleteRead(b"".join(chunks), resp.length)
-                        break
-                    chunks.append(chunk)
-                    size += len(chunk)
-                body = b"".join(chunks)
-            return Response(resp.status, headers, body)
-        except TimeoutError as e:
-            raise TransportTimeout("read") from e
-        except (http.client.HTTPException, OSError) as e:
-            raise TransportError("read", str(e)) from e
+            try:
+                conn.endheaders()
+            except TimeoutError as e:
+                raise TransportTimeout("send") from e
+            except OSError as e:
+                raise TransportError("connect", f"send failed: {e}") from e
+
+            try:
+                resp = conn.getresponse()
+                headers = tuple(resp.getheaders())
+                body = b""
+                if resp.status == 200:
+                    body = self._read_body(resp, req.max_bytes)
+                return Response(resp.status, headers, body)
+            except TimeoutError as e:
+                raise TransportTimeout("read") from e
+            except (http.client.HTTPException, OSError) as e:
+                raise TransportError("read", str(e)) from e
         finally:
+            if resp is not None:
+                resp.close()  # drop the reader so closing tls really closes it
             conn.sock = None  # the caller closes the socket
+
+    def _read_body(self, resp: http.client.HTTPResponse, max_bytes: int) -> bytes:
+        chunks: list[bytes] = []
+        size = 0
+        while size < max_bytes:
+            chunk = resp.read(min(self.CHUNK, max_bytes - size))
+            if not chunk:
+                # read(amt) reports a short Content-Length body as plain EOF;
+                # treat it as the read failure it is.
+                if resp.length:
+                    raise http.client.IncompleteRead(b"".join(chunks), resp.length)
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        return b"".join(chunks)
+
+
+class _DeadlineSocket:
+    """What ``http.client`` sees as its socket.
+
+    A socket timeout only bounds one ``recv``; a server that sends a byte just
+    before each timeout could keep the exchange going forever. So ``arm`` (set
+    the timeout to the time left before the deadline, or raise
+    :class:`TransportTimeout`) runs before every send and before every raw
+    read under ``http.client``'s buffered reader. No single wait can then
+    outlast the deadline, and the deadline is checked again before the next.
+    """
+
+    def __init__(self, sock: socket.socket, arm: Callable[[], None]):
+        self._sock = sock
+        self._arm = arm
+
+    def sendall(self, data: bytes) -> None:
+        self._arm()
+        self._sock.sendall(data)
+
+    def makefile(self, mode: str = "rb", *args: object, **kwargs: object) -> io.BufferedReader:
+        if mode != "rb":
+            raise ValueError(f"unsupported mode {mode!r}")
+        raw = self._sock.makefile("rb", buffering=0)
+        return io.BufferedReader(_DeadlineReader(raw, self._arm))
+
+    def close(self) -> None:
+        pass  # HTTPSTransport closes the real socket
+
+
+class _DeadlineReader(io.RawIOBase):
+    def __init__(self, raw: io.RawIOBase, arm: Callable[[], None]):
+        self._raw = raw
+        self._arm = arm
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b) -> int | None:  # type: ignore[override]
+        self._arm()
+        return self._raw.readinto(b)
+
+    def close(self) -> None:
+        if not self.closed:
+            try:
+                self._raw.close()
+            finally:
+                super().close()
