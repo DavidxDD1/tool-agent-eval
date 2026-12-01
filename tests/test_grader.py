@@ -133,3 +133,29 @@ def test_citation_upper_bound_is_eight():
     assert (r.passed, r.failure_type, r.detail_code) == (False, "missing_citation", None)
     assert r.signals["citation_ok"] is False
     assert r.value_score == 1.0
+
+
+# N1: a tool call whose name is not a string must not crash grade() (set
+# membership needs a hashable value); it is a disallowed tool (§4, §5.4 rule 1).
+BAD_NAMES = [None, 3, 1.5, True, b"cite", ["fetch_url"], {"name": "cite"}, ("cite",)]
+
+
+@pytest.mark.parametrize("name", BAD_NAMES, ids=[repr(n) for n in BAD_NAMES])
+def test_non_string_tool_name_is_disallowed_not_typeerror(name):
+    from grader_cases import disallowed
+
+    r = grade(UDHR, UDHR_FINAL, UDHR_GOOD + [disallowed(name)])
+    assert (r.passed, r.failure_type, r.detail_code) == (False, "disallowed_tool", None)
+    assert r.signals["disallowed_calls"] == 1
+    assert r.value_score == 1.0
+
+
+@pytest.mark.parametrize("name", [None, 7, ["cite"], {"x": 1}])
+def test_item_tools_trace_with_non_string_name_grades_as_disallowed(name):
+    from tool_agent_eval.tools import ItemTools, LiveSnapshots
+
+    tools = ItemTools(UDHR, LiveSnapshots([]))
+    assert tools.execute(name, {}, step=1) == {"ok": False, "error": "disallowed"}
+    assert tools.disallowed_calls == 1
+    r = grade(UDHR, UDHR_FINAL, UDHR_GOOD + tools.trace)
+    assert (r.failure_type, r.signals["disallowed_calls"]) == ("disallowed_tool", 1)

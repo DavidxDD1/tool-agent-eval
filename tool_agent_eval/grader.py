@@ -125,6 +125,11 @@ class _Item:
         self.min_citations: int = item.get("min_citations", 1)
         self.checks = {c["field"]: c for c in self.scoring.get("checks", [])}
 
+    def tool_allowed(self, name: Any) -> bool:
+        """A non-string name (``None``, a number, a list, a dict ...) is never
+        an allowed tool; checking it must not hit set hashing."""
+        return isinstance(name, str) and name in self.allowed_tools
+
     def field_matches(self, name: str, actual: Any) -> bool:
         """Whether ``actual`` passes this item's scoring comparison for ``name``."""
         ftype = self.fields[name]["type"]
@@ -241,7 +246,7 @@ def grade(
     threshold = it.pass_threshold()
     score_ok = score >= threshold
 
-    disallowed_calls = sum(1 for c in tool_calls if c.get("name") not in it.allowed_tools)
+    disallowed_calls = sum(1 for c in tool_calls if not it.tool_allowed(c.get("name")))
     fetch_calls = [c for c in tool_calls if c.get("name") == "fetch_url"]
     env_errors = [c.get("error") for c in fetch_calls if c.get("ok") is not True and c.get("error") in ENV_ERRORS]
     any_fetch_ok = any(c.get("ok") is True for c in fetch_calls)
