@@ -13,7 +13,8 @@ per-item summary (no success rate) and never touches ``runs/LATEST``.
 
 Exit codes (§7.1): 0 every selected item has a result; 2 suite validation
 failed (nothing written); 3 configuration or runner error, e.g. no
-``TOOL_AGENT_EVAL_MODEL``.
+``TOOL_AGENT_EVAL_MODEL`` or, for the production adapter, no ``OPENAI_API_KEY``
+(both checked before the run directory exists or anything is prefetched).
 """
 
 from __future__ import annotations

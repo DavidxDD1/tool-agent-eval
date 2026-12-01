@@ -129,17 +129,15 @@ def model_from_env(environ: Mapping[str, str]) -> str:
 
 
 def default_adapter(model: str, environ: Mapping[str, str]) -> ChatAdapter:
-    """The production adapter.
+    """The v1 production adapter: OpenAI-compatible Chat Completions (§5.2).
 
-    v1 wires exactly one adapter, but REQUIREMENTS §3/§5.2 do not name the
-    provider, wire protocol or key variable, so none is wired yet (ROLES §5
-    stop). Until the project manager records that decision in the
-    requirements, a run with a real model is a configuration error.
+    Raises :class:`ConfigError` when ``OPENAI_API_KEY`` is missing, empty or
+    blank, so the runner exits 3 before it creates a run directory or
+    prefetches. See :mod:`tool_agent_eval.openai_chat`.
     """
-    raise ConfigError(
-        "no production chat adapter is wired: docs/REQUIREMENTS.md §5.2 defines the adapter "
-        "interface but not the provider, protocol or key variable (waiting on a decision, ROLES §5)"
-    )
+    from .openai_chat import adapter_from_env  # imports this module
+
+    return adapter_from_env(model, environ)
 
 
 # --------------------------------------------------------------------------
