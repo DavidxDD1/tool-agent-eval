@@ -320,10 +320,11 @@ def test_runner_with_production_adapter_end_to_end(tmp_path, monkeypatch):
     transport = FakeTransport(script_as_native(GOOD_SCRIPT))
     rc, out, err, transport, fetch = _run(tmp_path, monkeypatch, ENV, transport)
     assert rc == 0, err
-    summary = json.loads(out)
-    assert summary["model"] == MODEL and summary["temperature"] == 0
-    (res,) = summary["items"]
-    assert res["final_valid"] is True and res["pass"] is True and res["steps"] == 5
+    (run_dir,) = [d for d in (tmp_path / "runs").iterdir() if d.is_dir()]
+    report = json.loads((run_dir / "report.json").read_text())
+    assert report["model"] == MODEL and report["temperature"] == 0
+    (res,) = report["items"]
+    assert res["final_fields"] is not None and res["pass"] is True
     assert [c["name"] for c in res["tool_calls"]] == list(TOOL_NAMES)
 
     assert len(transport.calls) == 5
@@ -346,7 +347,7 @@ def test_key_redacted_when_transport_error_contains_it(tmp_path, monkeypatch):
     assert KEY not in out + err + _all_run_text(tmp_path)
     assert not (tmp_path / "runs" / "LATEST").exists()
     (run_dir,) = (tmp_path / "runs").iterdir()
-    assert json.loads((run_dir / "dev-summary.json").read_text())["complete"] is False
+    assert json.loads((run_dir / "report.json").read_text())["complete"] is False
 
 
 def test_key_redacted_from_http_error_body(tmp_path, monkeypatch):

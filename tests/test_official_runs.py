@@ -1,0 +1,479 @@
+"""Official runs, reports, runs/LATEST, --baseline and --replay
+(REQUIREMENTS §7.1–§7.4). Temporary frozen-suite fixtures under
+``tmp_path/eval/frozen``; injected prefetch and scripted adapter, so no
+network and no model. The repository's real ``eval/frozen/v1.0.0.yaml`` is
+never run here."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import re
+from pathlib import Path
+
+from tool_agent_eval import runner
+from tool_agent_eval.agent import MODEL_ENV
+from tool_agent_eval.grader import FAILURE_TYPES
+from tool_agent_eval.report import COMPARISON_SENTENCES, ITEM_KEYS, UNOFFICIAL_SENTENCE
+
+from agent_fakes import (
+    GOOD_SCRIPT,
+    PAGE,
+    URL,
+    FakePrefetch,
+    ScriptedAdapter,
+    failed_prefetch,
+    frozen_items,
+    item,
+    ok_prefetch,
+    write_frozen_suite,
+    write_suite,
+)
+
+ENV = {MODEL_ENV: "scripted-test-model"}
+N = 12
+WRONG_FINAL = {"type": "final", "fields": {"radius_km": "1", "diameter_km": "2"}}
+
+
+class NoPrefetch:
+    """A replay must never prefetch."""
+
+    calls = 0
+
+    def __call__(self, item_id, url):
+        NoPrefetch.calls += 1
+        raise AssertionError(f"prefetch called during replay: {item_id} {url}")
+
+
+def _run(tmp_path, argv, replies=None, prefetch_fn=None, environ=ENV):
+    out, err = io.StringIO(), io.StringIO()
+    adapters = []
+
+    def make(model, env):
+        a = ScriptedAdapter(GOOD_SCRIPT * N if replies is None else replies, model=model)
+        adapters.append(a)
+        return a
+
+    rc = runner.main(
+        argv,
+        environ=environ,
+        adapter_factory=make,
+        prefetch_fn=prefetch_fn or FakePrefetch(),
+        runs_dir=tmp_path / "runs",
+        out=out,
+        err=err,
+    )
+    summary = json.loads(out.getvalue()) if out.getvalue() else None
+    return rc, summary, err.getvalue(), adapters
+
+
+def _report(tmp_path, run_id):
+    d = tmp_path / "runs" / run_id
+    return json.loads((d / "report.json").read_text(encoding="utf-8")), (d / "report.md").read_text(encoding="utf-8")
+
+
+def _latest(tmp_path):
+    p = tmp_path / "runs" / "LATEST"
+    return p.read_text(encoding="utf-8") if p.exists() else None
+
+
+def _run_dirs(tmp_path):
+    d = tmp_path / "runs"
+    return sorted(p.name for p in d.iterdir() if p.is_dir()) if d.exists() else []
+
+
+def _comparison_section(md):
+    return md.split("## 与上一次运行对比\n\n", 1)[1].split("\n", 1)[0]
+
+
+def _official(tmp_path, suite, replies=None, prefetch_fn=None, extra=()):
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite), *extra], replies, prefetch_fn)
+    assert rc == 0, err
+    return summary["run_id"]
+
+
+# --------------------------------------------------------------------------
+# Official path
+# --------------------------------------------------------------------------
+
+
+def test_official_frozen_run_without_history(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    fetch = FakePrefetch()
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite)], prefetch_fn=fetch)
+    assert rc == 0, err
+    run_id = summary["run_id"]
+    assert re.fullmatch(r"\d{8}T\d{6}Z-1\.0\.0-[0-9a-f]{8}", run_id)
+    assert summary["official"] is True and summary["comparison_status"] == "no_previous_run"
+    assert len(fetch.calls) == N
+
+    report, md = _report(tmp_path, run_id)
+    assert report["complete"] is True and report["official"] is True
+    assert (report["suite_id"], report["suite_version"]) == ("frozen-v1", "1.0.0")
+    assert report["suite_sha256"] == "sha256:" + hashlib.sha256(suite.read_bytes()).hexdigest()
+    assert report["run_id"] == run_id and report["mode"] == "live"
+    assert report["replay_of"] is None and report["snapshot_source_run_id"] == run_id
+    for k in ("started_at", "finished_at"):
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", report[k])
+    assert report["model"] == "scripted-test-model" and report["temperature"] == 0
+    assert report["limits"] == {"max_steps": 8, "item_timeout_s": 120, "fetch_timeout_s": 20,
+                                "max_body_bytes": 2000000, "model_text_chars": 32000}
+    assert (report["n_total"], report["n_passed"], report["n_failed"]) == (N, N, 0)
+    assert report["success_rate"] == 1.0 and report["mean_value_score"] == 1.0
+    assert report["failure_taxonomy"] == {k: 0 for k in FAILURE_TYPES}
+    assert len(report["items"]) == N
+    for it in report["items"]:
+        assert set(ITEM_KEYS) <= set(it)
+        assert set(it["citations"][0]) == {"url", "evidence", "field"}
+        assert all(set(c) == {"step", "name", "ok", "error"} for c in it["tool_calls"])
+        assert it["content_hashes"] == [{"url": URL, "content_hash": "sha256:" + hashlib.sha256(PAGE).hexdigest(),
+                                         "truncated": False}]
+
+    c = report["comparison"]
+    assert c["status"] == "no_previous_run" and c["invalid_reason"] is None
+    assert c["agent_delta_valid"] is False and c["baseline_run_id"] is None
+    assert c["success_rate_delta"] is None and c["success_rate_before"] is None
+    assert c["newly_passed"] == [] and c["newly_failed"] == []
+    assert c["taxonomy_delta"] == {k: None for k in FAILURE_TYPES}
+
+    assert md.startswith("# 评测报告\n\n- 套件：frozen-v1 1.0.0\n- 运行：" + run_id
+                         + "\n- 模式：live\n- 模型：scripted-test-model\n- 官方运行：是\n\n## 成功率\n\n12/12（1.0）\n")
+    assert UNOFFICIAL_SENTENCE not in md
+    assert _comparison_section(md) == "没有上一次官方运行。"
+    assert _latest(tmp_path) == run_id + "\n"
+    manifest = json.loads((tmp_path / "runs" / run_id / "manifest.json").read_text())
+    assert manifest["snapshot_source_run_id"] == run_id and len(manifest["records"]) == N
+
+
+def test_absolute_frozen_path_is_official(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items()).resolve()
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite)])
+    assert rc == 0 and summary["official"] is True
+
+
+def test_item_filter_on_frozen_suite_is_not_official(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    first = _official(tmp_path, suite)
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite), "--item", "item-03"], GOOD_SCRIPT)
+    assert rc == 0, err
+    report, md = _report(tmp_path, summary["run_id"])
+    assert report["official"] is False and report["complete"] is True and report["n_total"] == 1
+    assert UNOFFICIAL_SENTENCE in md and "- 官方运行：否" in md
+    # Not compared with runs/LATEST, and runs/LATEST is untouched.
+    assert report["comparison"]["status"] == "no_previous_run"
+    assert _latest(tmp_path) == first + "\n"
+
+
+def test_dev_run_does_not_compare_or_touch_latest(tmp_path):
+    frozen = write_frozen_suite(tmp_path, frozen_items())
+    first = _official(tmp_path, frozen)
+    dev = write_suite(tmp_path, [item()])
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(dev)], GOOD_SCRIPT)
+    assert rc == 0
+    report, md = _report(tmp_path, summary["run_id"])
+    assert report["official"] is False and report["comparison"]["status"] == "no_previous_run"
+    assert UNOFFICIAL_SENTENCE in md and _comparison_section(md) == "没有上一次官方运行。"
+    assert _latest(tmp_path) == first + "\n"
+
+
+def test_invalid_frozen_suite_exits_2_without_run_dir(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items(11))
+    fetch = FakePrefetch()
+    rc, summary, err, adapters = _run(tmp_path, ["--suite", str(suite)], prefetch_fn=fetch)
+    assert rc == 2 and summary is None and adapters == [] and fetch.calls == []
+    assert not (tmp_path / "runs").exists()
+
+
+def test_unfrozen_file_under_frozen_path_exits_2(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items(), frozen=False)
+    rc, *_ = _run(tmp_path, ["--suite", str(suite)])
+    assert rc == 2 and not (tmp_path / "runs").exists()
+
+
+def test_missing_model_on_frozen_suite_exits_3_without_run_dir(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    fetch = FakePrefetch()
+    rc, summary, err, adapters = _run(tmp_path, ["--suite", str(suite)], prefetch_fn=fetch, environ={})
+    assert rc == 3 and MODEL_ENV in err and fetch.calls == [] and not (tmp_path / "runs").exists()
+
+
+def test_adapter_failure_mid_run_exits_3_and_keeps_latest(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    first = _official(tmp_path, suite)
+
+    def boom(messages):
+        raise RuntimeError("upstream")
+
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite)], GOOD_SCRIPT * 3 + [boom])
+    assert rc == 3 and summary is None and "adapter call failed" in err
+    assert _latest(tmp_path) == first + "\n"
+    (second,) = [d for d in _run_dirs(tmp_path) if d != first]
+    report, md = _report(tmp_path, second)
+    assert report["complete"] is False and report["official"] is False
+    assert report["n_total"] == 3 and UNOFFICIAL_SENTENCE in md
+
+
+def test_existing_run_directory_is_not_overwritten(tmp_path, monkeypatch):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    monkeypatch.setattr(runner, "new_run_id", lambda version, now=None: "20270108T010203Z-1.0.0-a1b2c3d4")
+    existing = tmp_path / "runs" / "20270108T010203Z-1.0.0-a1b2c3d4"
+    existing.mkdir(parents=True)
+    (existing / "keep").write_text("x")
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite)])
+    assert rc == 3 and "cannot create run directory" in err
+    assert [p.name for p in existing.iterdir()] == ["keep"] and _latest(tmp_path) is None
+
+
+# --------------------------------------------------------------------------
+# Automatic comparison with runs/LATEST
+# --------------------------------------------------------------------------
+
+
+def test_live_run_compares_with_latest_but_is_not_attributable(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    first = _official(tmp_path, suite)
+    replies = GOOD_SCRIPT[:-1] + [WRONG_FINAL] + GOOD_SCRIPT * (N - 1)
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite)], replies)
+    assert rc == 0, err
+    report, md = _report(tmp_path, summary["run_id"])
+    c = report["comparison"]
+    assert c["status"] == "compared" and c["baseline_run_id"] == first
+    assert c["agent_delta_valid"] is False and c["invalid_reason"] == "live_network"
+    assert c["suite_version_match"] is True
+    assert c["success_rate_before"] == 1.0 and c["success_rate_after"] == 11 / 12
+    assert abs(c["success_rate_delta"] + 1 / 12) < 1e-12
+    assert c["newly_failed"] == ["item-00"] and c["newly_passed"] == []
+    assert sum(v for v in c["taxonomy_delta"].values()) == 1 and set(c["taxonomy_delta"]) == set(FAILURE_TYPES)
+    assert _comparison_section(md) == COMPARISON_SENTENCES["live_network"]
+    assert COMPARISON_SENTENCES["agent_delta_valid"] not in md
+    assert _latest(tmp_path) == summary["run_id"] + "\n"
+
+
+def test_latest_pointing_nowhere_is_no_previous_run(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    (tmp_path / "runs").mkdir()
+    (tmp_path / "runs" / "LATEST").write_text("20200101T000000Z-1.0.0-deadbeef\n")
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite)])
+    assert rc == 0 and summary["comparison_status"] == "no_previous_run"
+
+
+def test_new_suite_version_against_latest_is_version_mismatch(tmp_path):
+    first = _official(tmp_path, write_frozen_suite(tmp_path, frozen_items()))
+    suite2 = write_frozen_suite(tmp_path, frozen_items(), version="1.0.1")
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite2)])
+    assert rc == 0, err
+    report, md = _report(tmp_path, summary["run_id"])
+    c = report["comparison"]
+    assert (c["status"], c["invalid_reason"], c["baseline_run_id"]) == (
+        "suite_version_mismatch", "suite_version_mismatch", first)
+    assert c["suite_version_match"] is False and c["agent_delta_valid"] is False
+    assert c["success_rate_delta"] is None and c["newly_passed"] == [] and c["newly_failed"] == []
+    assert c["taxonomy_delta"] == {k: None for k in FAILURE_TYPES}
+    assert _comparison_section(md) == "套件版本不同，不计算成功率差值。"
+
+
+# --------------------------------------------------------------------------
+# Replay
+# --------------------------------------------------------------------------
+
+
+def test_replay_of_baseline_is_attributable(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    base = _official(tmp_path, suite)
+    NoPrefetch.calls = 0
+    rc, summary, err, adapters = _run(tmp_path, ["--suite", str(suite), "--replay", base], prefetch_fn=NoPrefetch())
+    assert rc == 0, err
+    assert NoPrefetch.calls == 0
+    report, md = _report(tmp_path, summary["run_id"])
+    assert report["mode"] == "replay" and report["replay_of"] == base
+    assert report["snapshot_source_run_id"] == base and report["official"] is True
+    assert report["n_passed"] == N
+    c = report["comparison"]
+    assert c["status"] == "compared" and c["baseline_run_id"] == base
+    assert c["agent_delta_valid"] is True and c["invalid_reason"] is None
+    assert c["success_rate_delta"] == 0.0 and c["taxonomy_delta"] == {k: 0 for k in FAILURE_TYPES}
+    assert "- 模式：replay" in md
+    assert _comparison_section(md) == "这次对比可以归因于智能体改动：套件版本相同，并且本次抓取回放了基线快照。"
+    assert _latest(tmp_path) == summary["run_id"] + "\n"
+
+    run_dir = tmp_path / "runs" / summary["run_id"]
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    base_manifest = json.loads((tmp_path / "runs" / base / "manifest.json").read_text())
+    assert manifest["snapshot_source_run_id"] == base and manifest["replay_of"] == base
+    assert manifest["records"] == base_manifest["records"]
+    assert not (run_dir / "snapshots").exists()
+
+
+def test_replay_gives_model_the_same_fetch_result_as_live(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    rc, live, _, live_adapters = _run(tmp_path, ["--suite", str(suite)])
+    rc, _, _, replay_adapters = _run(tmp_path, ["--suite", str(suite), "--replay", live["run_id"]],
+                                     prefetch_fn=NoPrefetch())
+    assert rc == 0
+    tool_msg = lambda a: a.calls[1][-1]  # noqa: E731 - the fetch_url result sent with step 2
+    assert tool_msg(live_adapters[0])["role"] == "tool"
+    assert tool_msg(live_adapters[0]) == tool_msg(replay_adapters[0])
+
+
+def test_chained_replay_reads_the_original_live_snapshots(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    live = _official(tmp_path, suite)
+    first = _official(tmp_path, suite, prefetch_fn=NoPrefetch(), extra=["--replay", live])
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite), "--replay", first], prefetch_fn=NoPrefetch())
+    assert rc == 0, err
+    report, md = _report(tmp_path, summary["run_id"])
+    assert report["replay_of"] == first and report["snapshot_source_run_id"] == live
+    assert report["n_passed"] == N
+    c = report["comparison"]
+    assert c["baseline_run_id"] == first and c["agent_delta_valid"] is True
+
+
+def test_replay_with_other_baseline_is_replay_baseline_mismatch(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    a = _official(tmp_path, suite)
+    b = _official(tmp_path, suite)
+    rc, summary, err, _ = _run(
+        tmp_path,
+        ["--suite", str(suite), "--replay", a, "--baseline", str(tmp_path / "runs" / b / "report.json")],
+        prefetch_fn=NoPrefetch(),
+    )
+    assert rc == 0, err
+    report, md = _report(tmp_path, summary["run_id"])
+    c = report["comparison"]
+    assert (c["status"], c["baseline_run_id"], c["invalid_reason"]) == ("compared", b, "replay_baseline_mismatch")
+    assert c["agent_delta_valid"] is False
+    assert _comparison_section(md) == "这次回放的不是对比基线那一次运行，不把分数差归因于智能体。"
+
+
+def test_replay_after_suite_bytes_changed_is_hash_mismatch(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    base = _official(tmp_path, suite)
+    write_frozen_suite(tmp_path, frozen_items(notes="edited fixture"))
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite), "--replay", base], prefetch_fn=NoPrefetch())
+    assert rc == 0, err
+    report, md = _report(tmp_path, summary["run_id"])
+    c = report["comparison"]
+    assert (c["status"], c["invalid_reason"]) == ("suite_version_mismatch", "suite_hash_mismatch")
+    assert c["suite_version_match"] is True and c["success_rate_delta"] is None
+    assert _comparison_section(md) == "套件版本号相同但文件内容已变，不计算成功率差值。"
+
+
+def test_replay_with_missing_snapshot_body(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    base = _official(tmp_path, suite)
+    for f in (tmp_path / "runs" / base / "snapshots").iterdir():
+        f.unlink()
+    replies = [GOOD_SCRIPT[0], WRONG_FINAL] * N
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite), "--replay", base], replies, NoPrefetch())
+    assert rc == 0, err
+    report, md = _report(tmp_path, summary["run_id"])
+    it = report["items"][0]
+    assert it["tool_calls"][0]["error"] == "snapshot_missing"
+    assert (it["failure_type"], it["detail_code"]) == ("tool_error", "incomplete_snapshot")
+    assert "| item-00 | 否 | 0.0 | tool_error | 回放快照缺少该 URL 或哈希不一致（incomplete_snapshot） |" in md
+    c = report["comparison"]
+    assert (c["status"], c["invalid_reason"], c["agent_delta_valid"]) == ("compared", "incomplete_snapshot", False)
+    assert c["newly_failed"] == [f"item-{i:02d}" for i in range(N)]
+    assert _comparison_section(md) == "回放快照不完整，不把分数差归因于智能体。"
+
+
+def test_replay_with_tampered_snapshot_is_mismatch(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    base = _official(tmp_path, suite)
+    for f in (tmp_path / "runs" / base / "snapshots").iterdir():
+        f.write_bytes(b"tampered")
+    replies = [GOOD_SCRIPT[0], WRONG_FINAL] * N
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite), "--replay", base], replies, NoPrefetch())
+    report, _ = _report(tmp_path, summary["run_id"])
+    assert report["items"][0]["tool_calls"][0]["error"] == "snapshot_mismatch"
+    assert report["comparison"]["invalid_reason"] == "incomplete_snapshot"
+
+
+def test_replay_manifest_missing_a_record_is_incomplete_even_if_unfetched(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    base = _official(tmp_path, suite)
+    mpath = tmp_path / "runs" / base / "manifest.json"
+    manifest = json.loads(mpath.read_text())
+    manifest["records"] = manifest["records"][1:]
+    mpath.write_text(json.dumps(manifest))
+    # item-00 now has no record; the model never calls fetch_url for it.
+    replies = [WRONG_FINAL] + GOOD_SCRIPT * (N - 1)
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite), "--replay", base], replies, NoPrefetch())
+    assert rc == 0, err
+    report, _ = _report(tmp_path, summary["run_id"])
+    assert report["comparison"]["invalid_reason"] == "incomplete_snapshot"
+
+
+def test_recorded_environment_failure_keeps_replay_attributable(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+
+    def fetch(item_id, url):
+        return failed_prefetch(item_id, url, "timeout") if item_id == "item-00" else ok_prefetch(item_id, url)
+
+    replies = [GOOD_SCRIPT[0], WRONG_FINAL] + GOOD_SCRIPT * (N - 1)
+    base = _official(tmp_path, suite, replies, FakePrefetch(fetch))
+    manifest = json.loads((tmp_path / "runs" / base / "manifest.json").read_text())
+    assert manifest["records"][0]["ok"] is False and manifest["records"][0]["error"] == "timeout"
+
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite), "--replay", base], replies, NoPrefetch())
+    assert rc == 0, err
+    report, md = _report(tmp_path, summary["run_id"])
+    it = report["items"][0]
+    assert it["tool_calls"][0]["error"] == "timeout"
+    assert (it["failure_type"], it["detail_code"]) == ("tool_error", "fetch_failed")
+    assert it["content_hashes"] == [{"url": URL, "content_hash": None, "truncated": None}]
+    c = report["comparison"]
+    assert c["agent_delta_valid"] is True and c["invalid_reason"] is None
+    assert "| item-00 | 否 | 0.0 | tool_error | 抓取失败（fetch_failed） |" in md
+
+
+def test_replay_of_unknown_run_exits_3_before_run_dir(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    for bad in ("20200101T000000Z-1.0.0-deadbeef", "../x", ".."):
+        rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite), "--replay", bad], prefetch_fn=NoPrefetch())
+        assert rc == 3 and summary is None
+    assert _run_dirs(tmp_path) == []
+
+
+def test_unreadable_baseline_exits_3_before_run_dir(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json")
+    for path in (bad, tmp_path / "missing.json"):
+        rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite), "--baseline", str(path)])
+        assert rc == 3 and "baseline" in err
+    assert not (tmp_path / "runs").exists()
+
+
+def test_explicit_baseline_on_live_run(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    a = _official(tmp_path, suite)
+    _official(tmp_path, suite)
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite), "--baseline", str(tmp_path / "runs" / a / "report.json")])
+    report, _ = _report(tmp_path, summary["run_id"])
+    assert report["comparison"]["baseline_run_id"] == a
+    assert report["comparison"]["invalid_reason"] == "live_network"
+
+
+# --------------------------------------------------------------------------
+# No page text, no secrets
+# --------------------------------------------------------------------------
+
+
+def test_reports_hold_no_page_text_or_secrets(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    env = {**ENV, "OPENAI_API_KEY": "sk-secret-value-123", "SOME_TOKEN": "tok-secret-456"}
+    outs = []
+    rc, live, *_ = _run(tmp_path, ["--suite", str(suite)], environ=env)
+    outs.append(json.dumps(live))
+    rc, replay, *_ = _run(tmp_path, ["--suite", str(suite), "--replay", live["run_id"]],
+                          prefetch_fn=NoPrefetch(), environ=env)
+    outs.append(json.dumps(replay))
+    for rid in (live["run_id"], replay["run_id"]):
+        d = tmp_path / "runs" / rid
+        outs += [(d / f).read_text(encoding="utf-8") for f in ("report.json", "report.md", "manifest.json")]
+    outs.append((tmp_path / "runs" / "LATEST").read_text())
+    for blob in outs:
+        assert "Planet" not in blob and '"text"' not in blob
+        assert "sk-secret-value-123" not in blob and "tok-secret-456" not in blob

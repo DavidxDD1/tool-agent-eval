@@ -130,3 +130,24 @@ def write_suite(root: Path, items: list[dict[str, Any]], name: str = "smoke.yaml
     path = d / name
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
+
+
+def write_frozen_suite(
+    root: Path, items: list[dict[str, Any]], version: str = "1.0.0", **suite: Any
+) -> Path:
+    """Write a frozen suite as JSON under ``root/eval/frozen/v<version>.yaml``.
+
+    A temporary fixture only; the loader still requires 12–20 items,
+    ``frozen: true`` and ``pass_threshold`` 1.
+    """
+    d = root / "eval" / "frozen"
+    d.mkdir(parents=True, exist_ok=True)
+    data = {"id": "frozen-v1", "version": version, "frozen": True, "items": items}
+    data.update(suite)
+    path = d / f"v{version}.yaml"
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def frozen_items(n: int = 12, **overrides: Any) -> list[dict[str, Any]]:
+    return [item(id=f"item-{i:02d}", **overrides) for i in range(n)]
