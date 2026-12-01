@@ -45,6 +45,14 @@ DEFAULT_BASE_URL = "https://api.openai.com/v1"
 COMPLETIONS_PATH = "/chat/completions"
 REQUEST_TIMEOUT_S = LIMITS["item_timeout_s"]
 _ERROR_DETAIL_CHARS = 300
+# Sent on every request. Without it the official urllib transport sends
+# urllib's default "Python-urllib/3.x", which some reverse proxies in front of
+# compatible endpoints reject with 403 (e.g. Cloudflare error 1010). A fixed,
+# common desktop-browser value; never generated per request.
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
 
 # (url, headers, body, timeout_s) -> (http status, response body)
 Transport = Callable[[str, Mapping[str, str], bytes, float], tuple[int, bytes]]
@@ -300,6 +308,7 @@ class OpenAIChatAdapter:
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "User-Agent": USER_AGENT,
         }
         transport = self._transport or default_transport
         status, raw = transport(self.url, headers, payload, self.timeout_s)
