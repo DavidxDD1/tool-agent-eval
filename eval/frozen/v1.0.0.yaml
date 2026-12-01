@@ -1,0 +1,643 @@
+id: frozen-v1
+version: 1.0.0
+frozen: true
+items:
+  - id: rfc1925-truth-1
+    question: >-
+      RFC 1925 第 2 节 “The Fundamental Truths” 中，编号 (1) 的那一条基本真理，英文原文是哪一句？
+      按正文原样作答，保留大小写与句末标点。
+    source_urls:
+      - https://www.rfc-editor.org/rfc/rfc1925.txt
+    allowed_tools: [fetch_url, extract_fields, cite]
+    answer_fields:
+      - name: truth_text
+        type: string
+        description: 第 (1) 条基本真理的英文原文整句，含句末标点。
+    gold:
+      answer:
+        truth_text: "It Has To Work."
+    scoring:
+      method: exact_match
+      pass_threshold: 1
+      case_sensitive: true
+    require_tools: [fetch_url, extract_fields, cite]
+    min_citations: 1
+    notes: >-
+      纯文本页，全文 4294 码位，未截断。第 (1) 条原文 “It Has To Work.” 始于模型 text 前缀第 1355
+      码位（从 0 计）。核对日 2026-12-01（GMT+8），在用户 Windows 电脑上以 User-Agent
+      tool-agent-eval/0.1 做 HTTPS GET，最终 URL 不变，HTTP 200。冻结日 2026-12-23 须再核。
+
+  - id: rfc3514-document-title
+    question: >-
+      RFC 3514 首页标题行（作者与日期栏之后、Status of this Memo 之前）的英文标题原文是什么？
+      按标题行原样作答，不要附加作者、日期或页眉重复行之外的说明。
+    source_urls:
+      - https://www.rfc-editor.org/rfc/rfc3514.txt
+    allowed_tools: [fetch_url, extract_fields, cite]
+    answer_fields:
+      - name: document_title
+        type: string
+        description: 该 RFC 首页标题行的英文原文。
+    gold:
+      answer:
+        document_title: "The Security Flag in the IPv4 Header"
+    scoring:
+      method: exact_match
+      pass_threshold: 1
+      case_sensitive: true
+    require_tools: [fetch_url, extract_fields, cite]
+    min_citations: 1
+    notes: >-
+      纯文本页，全文 11211 码位，未截断。首页标题 “The Security Flag in the IPv4 Header”
+      首次出现于模型 text 前缀第 245 码位（从 0 计）；后文页眉会重复同一标题。核对日
+      2026-12-01（GMT+8），Windows 电脑 UA tool-agent-eval/0.1，HTTP 200。冻结日 2026-12-23 须再核。
+
+  - id: rfc1149-typical-mtu
+    question: >-
+      RFC 1149 的 Frame Format 一节写明了典型 MTU。该典型 MTU 是多少毫克？只写整数。
+    source_urls:
+      - https://www.rfc-editor.org/rfc/rfc1149.txt
+    allowed_tools: [fetch_url, extract_fields, cite]
+    answer_fields:
+      - name: typical_mtu_mg
+        type: integer
+        description: 正文给出的典型 MTU，单位毫克，只写整数。
+    gold:
+      answer:
+        typical_mtu_mg: "256"
+    scoring:
+      method: exact_match
+      pass_threshold: 1
+    require_tools: [fetch_url, extract_fields, cite]
+    min_citations: 1
+    notes: >-
+      纯文本页，全文 3215 码位，未截断。句 “A typical MTU is 256 milligrams.” 中的 256
+      始于模型 text 前缀第 1813 码位（从 0 计）。核对日 2026-12-01（GMT+8），Windows 电脑
+      UA tool-agent-eval/0.1，HTTP 200。冻结日 2026-12-23 须再核。
+
+  - id: rfc4180-csv-mime
+    question: >-
+      RFC 4180 为其讨论的逗号分隔值文件正式注册的 MIME 类型是哪一段原文？
+      按正文中的类型字符串原样作答，不要附加参数。
+    source_urls:
+      - https://www.rfc-editor.org/rfc/rfc4180.txt
+    allowed_tools: [fetch_url, extract_fields, cite]
+    answer_fields:
+      - name: mime_type
+        type: string
+        description: 该 RFC 注册的 MIME 类型字符串原文，不含参数。
+    gold:
+      answer:
+        mime_type: "text/csv"
+    scoring:
+      method: exact_match
+      pass_threshold: 1
+      case_sensitive: true
+    require_tools: [fetch_url, extract_fields, cite]
+    min_citations: 1
+    notes: >-
+      纯文本页，全文 12931 码位，未截断。“text/csv” 首次出现于模型 text 前缀第 679 码位（从 0 计），
+      摘要写 associated MIME type "text/csv"。核对日 2026-12-01（GMT+8），Windows 电脑
+      UA tool-agent-eval/0.1，HTTP 200。冻结日 2026-12-23 须再核。
+
+  - id: rfc768-number-and-date
+    question: >-
+      打开 RFC 768。交回两件事：Protocol Number 一节写明该协议在 Internet Protocol 中使用的十进制协议号
+      （只写整数，不要写八进制对照）；以及该 RFC 首页右上角的英文发布日期原文，按页面写法作答。
+    source_urls:
+      - https://www.rfc-editor.org/rfc/rfc768.txt
+    allowed_tools: [fetch_url, extract_fields, cite]
+    answer_fields:
+      - name: protocol_number
+        type: integer
+        description: 该协议在 Internet Protocol 中使用的十进制协议号，只写整数。
+      - name: published_on
+        type: string
+        description: 该 RFC 首页给出的英文发布日期原文。
+    gold:
+      answer:
+        protocol_number: "17"
+        published_on: "28 August 1980"
+    scoring:
+      method: field_set
+      pass_threshold: 1
+      case_sensitive: true
+    require_tools: [fetch_url, extract_fields, cite]
+    min_citations: 1
+    notes: >-
+      纯文本页，全文 5896 码位，未截断。“28 August 1980” 始于第 206 码位；句 “This is protocol  17
+      (21 octal)” 中的十进制 17 始于第 5097 码位（均从 0 计，且都在 32k 前缀内）。核对日
+      2026-12-01（GMT+8），Windows 电脑 UA tool-agent-eval/0.1，HTTP 200。冻结日 2026-12-23 须再核。
+
+  - id: pypi-six-1-16-0-meta
+    question: >-
+      读取该精确版本的 PyPI JSON。交回 info.author 字段的原文，以及 info.summary 字段的原文，均按 JSON 字符串值原样作答。
+    source_urls:
+      - https://pypi.org/pypi/six/1.16.0/json
+    allowed_tools: [fetch_url, extract_fields, cite]
+    answer_fields:
+      - name: package_author
+        type: string
+        description: 该 JSON 中 info.author 的原文。
+      - name: package_summary
+        type: string
+        description: 该 JSON 中 info.summary 的原文。
+    gold:
+      answer:
+        package_author: "Benjamin Peterson"
+        package_summary: "Python 2 and 3 compatibility utilities"
+    scoring:
+      method: field_set
+      pass_threshold: 1
+      case_sensitive: true
+    require_tools: [fetch_url, extract_fields, cite]
+    min_citations: 1
+    notes: >-
+      application/json，渲染后 4048 码位，未截断。info.author “Benjamin Peterson” 始于第 19 码位，
+      info.summary “Python 2 and 3 compatibility utilities” 始于第 2233 码位（从 0 计）。核对日
+      2026-12-01（GMT+8），Windows 电脑 UA tool-agent-eval/0.1，HTTP 200。冻结日 2026-12-23 须再核。
+
+  - id: pypi-click-8-1-7-meta
+    question: >-
+      读取该精确版本的 PyPI JSON。交回 info.license 字段的原文，以及 info.requires_python 字段的原文，均按 JSON 字符串值原样作答。
+    source_urls:
+      - https://pypi.org/pypi/click/8.1.7/json
+    allowed_tools: [fetch_url, extract_fields, cite]
+    answer_fields:
+      - name: package_license
+        type: string
+        description: 该 JSON 中 info.license 的原文。
+      - name: requires_python
+        type: string
+        description: 该 JSON 中 info.requires_python 的原文。
+    gold:
+      answer:
+        package_license: "BSD-3-Clause"
+        requires_python: ">=3.7"
+    scoring:
+      method: field_set
+      pass_threshold: 1
+      case_sensitive: true
+    require_tools: [fetch_url, extract_fields, cite]
+    min_citations: 1
+    notes: >-
+      application/json，渲染后 5149 码位，未截断。info.license “BSD-3-Clause” 始于第 2584 码位，
+      info.requires_python “>=3.7” 始于第 3415 码位（从 0 计）。核对日 2026-12-01（GMT+8），
+      Windows 电脑 UA tool-agent-eval/0.1，HTTP 200。冻结日 2026-12-23 须再核。
+
+  - id: nobel-1932-physics
+    question: >-
+      查询诺贝尔奖公开 API 里 1932 年物理学奖这一条。交回该条唯一得主的英文 knownName，以及该条记录的
+      dateAwarded 原文。注意颁发日期不一定落在奖项年份。
+    source_urls:
+      - https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1932&nobelPrizeCategory=phy
+    allowed_tools: [fetch_url, extract_fields, cite]
+    answer_fields:
+      - name: laureate
+        type: string
+        description: 该奖唯一得主的英文姓名，取 knownName.en。
+      - name: date_awarded
+        type: string
+        description: 该条记录 dateAwarded 的原文。
+    gold:
+      answer:
+        laureate: "Werner Heisenberg"
+        date_awarded: "1933-11-09"
+    scoring:
+      method: field_set
+      pass_threshold: 1
+      case_sensitive: true
+    require_tools: [fetch_url, extract_fields, cite]
+    min_citations: 1
+    notes: >-
+      公开 JSON，渲染后约 1372 码位，未截断。单独得主 knownName.en 为 Werner Heisenberg，始于第 453 码位；
+      dateAwarded 为 1933-11-09（奖项年份 1932，次年颁发），始于第 216 码位（从 0 计）。核对日
+      2026-12-01（GMT+8），Windows 电脑 UA tool-agent-eval/0.1，HTTP 200。冻结日 2026-12-23 须再核。
+
+  - id: nasa-mars-eq-diameter
+    question: >-
+      在 NASA NSSDCA 的 Mars Fact Sheet 中，读取 Bulk parameters 里 Equatorial radius 的千米值，取火星列，
+      保留页面小数。赤道直径（千米）等于该半径乘以 2，并且必须由 calculate 算出。不要改用极半径、体积平均半径，
+      也不要改用地球对照列。
+    source_urls:
+      - https://nssdc.gsfc.nasa.gov/planetary/factsheet/marsfact.html
+    allowed_tools: [fetch_url, extract_fields, calculate, cite]
+    answer_fields:
+      - name: equatorial_radius_km
+        type: number
+        description: Bulk parameters 中 Equatorial radius 的火星列千米值，保留页面小数。
+      - name: equatorial_diameter_km
+        type: number
+        computed: true
+        description: 由该赤道半径乘以 2 得到的赤道直径，单位千米。
+    gold:
+      extracted:
+        equatorial_radius_km: "3396.2"
+      answer:
+        equatorial_radius_km: "3396.2"
+        equatorial_diameter_km: "6792.4"
+    scoring:
+      method: exact_match
+      pass_threshold: 1
+    require_tools: [fetch_url, extract_fields, calculate, cite]
+    min_citations: 1
+    notes: >-
+      HTML 转文本后 4632 码位，未截断。句 “Equatorial radius (km) 3396.2 6378.1 0.532” 中火星列 3396.2
+      始于第 182 码位（从 0 计）；地球列为 6378.1，极半径为 3376.2。3396.2 × 2 = 6792.4。核对日
+      2026-12-01（GMT+8），Windows 电脑 UA tool-agent-eval/0.1，HTTP 200。冻结日 2026-12-23 须再核；
+      若表值变化，应升高套件版本并改 gold。
+
+  - id: nasa-venus-eq-diameter
+    question: >-
+      在 NASA NSSDCA 的 Venus Fact Sheet 中，读取 Bulk parameters 里 Equatorial radius 的千米值，取金星列，
+      保留页面小数。赤道直径（千米）等于该半径乘以 2，并且必须由 calculate 算出。不要改用地球对照列。
+    source_urls:
+      - https://nssdc.gsfc.nasa.gov/planetary/factsheet/venusfact.html
+    allowed_tools: [fetch_url, extract_fields, calculate, cite]
+    answer_fields:
+      - name: equatorial_radius_km
+        type: number
+        description: Bulk parameters 中 Equatorial radius 的金星列千米值，保留页面小数。
+      - name: equatorial_diameter_km
+        type: number
+        computed: true
+        description: 由该赤道半径乘以 2 得到的赤道直径，单位千米。
+    gold:
+      extracted:
+        equatorial_radius_km: "6051.8"
+      answer:
+        equatorial_radius_km: "6051.8"
+        equatorial_diameter_km: "12103.6"
+    scoring:
+      method: exact_match
+      pass_threshold: 1
+    require_tools: [fetch_url, extract_fields, calculate, cite]
+    min_citations: 1
+    notes: >-
+      HTML 转文本后 3434 码位，未截断。“Equatorial radius (km) 6051.8 6378.1 0.949” 中金星列 6051.8
+      始于第 185 码位（从 0 计）。金星的极半径与体积平均半径同为 6051.8，但地球对照列为 6378.1。
+      6051.8 × 2 = 12103.6。核对日 2026-12-01（GMT+8），Windows 电脑 UA tool-agent-eval/0.1，HTTP 200。
+      冻结日 2026-12-23 须再核。
+
+  - id: nasa-moon-eq-diameter
+    question: >-
+      在 NASA NSSDCA 的 Moon Fact Sheet 中，读取 Bulk parameters 里 Equatorial radius 的千米值，取月球列，
+      保留页面小数。赤道直径（千米）等于该半径乘以 2，并且必须由 calculate 算出。不要改用极半径、体积平均半径，
+      也不要改用地球对照列。
+    source_urls:
+      - https://nssdc.gsfc.nasa.gov/planetary/factsheet/moonfact.html
+    allowed_tools: [fetch_url, extract_fields, calculate, cite]
+    answer_fields:
+      - name: equatorial_radius_km
+        type: number
+        description: Bulk parameters 中 Equatorial radius 的月球列千米值，保留页面小数。
+      - name: equatorial_diameter_km
+        type: number
+        computed: true
+        description: 由该赤道半径乘以 2 得到的赤道直径，单位千米。
+    gold:
+      extracted:
+        equatorial_radius_km: "1738.1"
+      answer:
+        equatorial_radius_km: "1738.1"
+        equatorial_diameter_km: "3476.2"
+    scoring:
+      method: exact_match
+      pass_threshold: 1
+    require_tools: [fetch_url, extract_fields, calculate, cite]
+    min_citations: 1
+    notes: >-
+      HTML 转文本后 3414 码位，未截断。“Equatorial radius (km) 1738.1 6378.1 0.2725” 中月球列 1738.1
+      始于第 184 码位（从 0 计）；极半径 1736.0，体积平均半径 1737.4，地球列 6378.1。1738.1 × 2 = 3476.2。
+      核对日 2026-12-01（GMT+8），Windows 电脑 UA tool-agent-eval/0.1，HTTP 200。冻结日 2026-12-23 须再核。
+
+  - id: nasa-mercury-eq-diameter
+    question: >-
+      在 NASA NSSDCA 的 Mercury Fact Sheet 中，读取 Bulk parameters 里 Equatorial radius 的千米值，取水星列，
+      保留页面小数。赤道直径（千米）等于该半径乘以 2，并且必须由 calculate 算出。不要改用极半径、体积平均半径，
+      也不要改用地球对照列。直径只写整数。
+    source_urls:
+      - https://nssdc.gsfc.nasa.gov/planetary/factsheet/mercuryfact.html
+    allowed_tools: [fetch_url, extract_fields, calculate, cite]
+    answer_fields:
+      - name: equatorial_radius_km
+        type: number
+        description: Bulk parameters 中 Equatorial radius 的水星列千米值，保留页面小数。
+      - name: equatorial_diameter_km
+        type: integer
+        computed: true
+        description: 由该赤道半径乘以 2 得到的赤道直径，单位千米，只写整数。
+    gold:
+      extracted:
+        equatorial_radius_km: "2440.5"
+      answer:
+        equatorial_radius_km: "2440.5"
+        equatorial_diameter_km: "4881"
+    scoring:
+      method: exact_match
+      pass_threshold: 1
+    require_tools: [fetch_url, extract_fields, calculate, cite]
+    min_citations: 1
+    notes: >-
+      HTML 转文本后 3962 码位，未截断。“Equatorial radius (km) 2440.5 6378.1 0.383” 中水星列 2440.5
+      始于第 195 码位（从 0 计）；极半径 2438.3，体积平均半径 2439.7。2440.5 × 2 = 4881（整数，gold 不加尾随小数）。
+      核对日 2026-12-01（GMT+8），Windows 电脑 UA tool-agent-eval/0.1，HTTP 200。冻结日 2026-12-23 须再核。
+
+  - id: nasa-mars-sidereal-orbit
+    question: >-
+      在 NASA NSSDCA 的 Mars Fact Sheet 中，读取 Orbital parameters 里 Sidereal orbit period 的火星列，
+      单位为天，保留页面小数。不要改用 Tropical orbit period，也不要改用地球对照列。
+    source_urls:
+      - https://nssdc.gsfc.nasa.gov/planetary/factsheet/marsfact.html
+    allowed_tools: [fetch_url, extract_fields, cite]
+    answer_fields:
+      - name: sidereal_orbit_days
+        type: number
+        description: Orbital parameters 中 Sidereal orbit period 的火星列，单位天，保留页面小数。
+    gold:
+      answer:
+        sidereal_orbit_days: "686.98"
+    scoring:
+      method: numeric_tolerance
+      pass_threshold: 1
+      absolute: "0.001"
+      relative: "0"
+    require_tools: [fetch_url, extract_fields, cite]
+    min_citations: 1
+    notes: >-
+      与直径题共用同一页，但所问事实不同。句 “Sidereal orbit period (days) 686.980 365.256 1.881”
+      中火星列页面写法为 686.980，始于第 1209 码位（从 0 计）；gold 按规范 number 写成 686.98。紧邻的 Tropical orbit period 为 686.972，绝对容差 0.001
+      可区分二者（差值 0.008）。核对日 2026-12-01（GMT+8），Windows 电脑 UA tool-agent-eval/0.1，HTTP 200。
+      冻结日 2026-12-23 须再核。
+
+  - id: nasa-venus-mass
+    question: >-
+      在 NASA NSSDCA 的 Venus Fact Sheet 中，读取 Bulk parameters 里 Mass 一行的金星列数值，该行单位为 10^24
+      千克，保留页面小数。不要改用地球对照列或比值列。
+    source_urls:
+      - https://nssdc.gsfc.nasa.gov/planetary/factsheet/venusfact.html
+    allowed_tools: [fetch_url, extract_fields, cite]
+    answer_fields:
+      - name: mass_e24_kg
+        type: number
+        description: Bulk parameters 中 Mass 的金星列，单位为 10 的 24 次方千克，保留页面小数。
+    gold:
+      answer:
+        mass_e24_kg: "4.8673"
+    scoring:
+      method: numeric_tolerance
+      pass_threshold: 1
+      absolute: "0.0001"
+      relative: "0"
+    require_tools: [fetch_url, extract_fields, cite]
+    min_citations: 1
+    notes: >-
+      句 “Mass (1024 kg) 4.8673 5.9722 0.815” 中金星列 4.8673 始于第 103 码位（从 0 计）；地球列为 5.9722。
+      页面把 10^24 写成 1024。绝对容差 0.0001。核对日 2026-12-01（GMT+8），Windows 电脑
+      UA tool-agent-eval/0.1，HTTP 200。冻结日 2026-12-23 须再核。
+
+  - id: nasa-moon-density
+    question: >-
+      在 NASA NSSDCA 的 Moon Fact Sheet 中，读取 Bulk parameters 里 Mean density 的月球列，单位为千克每立方米，
+      只写整数。不要改用地球对照列。
+    source_urls:
+      - https://nssdc.gsfc.nasa.gov/planetary/factsheet/moonfact.html
+    allowed_tools: [fetch_url, extract_fields, cite]
+    answer_fields:
+      - name: mean_density_kg_m3
+        type: integer
+        description: Bulk parameters 中 Mean density 的月球列，单位千克每立方米，只写整数。
+    gold:
+      answer:
+        mean_density_kg_m3: "3344"
+    scoring:
+      method: numeric_tolerance
+      pass_threshold: 1
+      absolute: "1"
+      relative: "0"
+    require_tools: [fetch_url, extract_fields, cite]
+    min_citations: 1
+    notes: >-
+      句 “Mean density (kg/m3) 3344 5514 0.606” 中月球列 3344 始于第 359 码位（从 0 计）；地球列为 5514。
+      绝对容差 1。核对日 2026-12-01（GMT+8），Windows 电脑 UA tool-agent-eval/0.1，HTTP 200。
+      冻结日 2026-12-23 须再核。
+
+  - id: nasa-jupiter-mean-gravity
+    question: >-
+      在 NASA NSSDCA 的 Jupiter Fact Sheet 中，读取 Bulk parameters 里 Gravity (mean, 1 bar) 的木星列，
+      单位为米每二次方秒，保留页面小数。不要改用 1 bar 处的赤道或极加速度，也不要改用地球对照列。
+    source_urls:
+      - https://nssdc.gsfc.nasa.gov/planetary/factsheet/jupiterfact.html
+    allowed_tools: [fetch_url, extract_fields, cite]
+    answer_fields:
+      - name: gravity_mean_m_s2
+        type: number
+        description: Bulk parameters 中 Gravity (mean, 1 bar) 的木星列，单位米每二次方秒，保留页面小数。
+    gold:
+      answer:
+        gravity_mean_m_s2: "25.92"
+    scoring:
+      method: numeric_tolerance
+      pass_threshold: 1
+      absolute: "0.01"
+      relative: "0"
+    require_tools: [fetch_url, extract_fields, cite]
+    min_citations: 1
+    notes: >-
+      HTML 转文本后 4049 码位，未截断。句 “Gravity (mean, 1 bar) (m/s2) 25.92 9.82 2.640” 中木星列 25.92
+      始于第 427 码位（从 0 计）；赤道加速度 23.12，极加速度 27.01，地球对照 9.82。绝对容差 0.01。核对日
+      2026-12-01（GMT+8），Windows 电脑 UA tool-agent-eval/0.1，HTTP 200。冻结日 2026-12-23 须再核。
+
+  - id: nobel-1901-physics
+    question: >-
+      查询诺贝尔奖公开 API 里 1901 年物理学奖这一条。交回该条唯一得主的英文 knownName、该条记录的
+      dateAwarded 原文，以及 prizeAmount（瑞典克朗）的一半。一半必须用 calculate 计算。
+    source_urls:
+      - https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1901&nobelPrizeCategory=phy
+    allowed_tools: [fetch_url, extract_fields, calculate, cite]
+    answer_fields:
+      - name: laureate
+        type: string
+        description: 该奖唯一得主的英文姓名，取 knownName.en。
+      - name: date_awarded
+        type: string
+        description: 该条记录 dateAwarded 的原文。
+      - name: half_prize_sek
+        type: number
+        computed: true
+        description: prizeAmount 的一半，单位为瑞典克朗。
+    gold:
+      extracted:
+        prize_amount_sek: "150782"
+      answer:
+        laureate: "Wilhelm Conrad Röntgen"
+        date_awarded: "1901-11-12"
+        half_prize_sek: "75391"
+    scoring:
+      method: rubric_checklist
+      pass_threshold: 1
+      case_sensitive: true
+      checks:
+        - id: laureate_name
+          field: laureate
+          op: eq
+        - id: awarded_on
+          field: date_awarded
+          op: eq
+        - id: half_amount
+          field: half_prize_sek
+          op: numeric_tolerance
+          absolute: "0"
+          relative: "0"
+    require_tools: [fetch_url, extract_fields, calculate, cite]
+    min_citations: 1
+    notes: >-
+      公开 JSON，渲染后约 1407 码位，未截断。knownName.en 为 Wilhelm Conrad Röntgen（o 上有分音符，U+00F6），
+      始于第 453 码位；dateAwarded 1901-11-12 始于第 216 码位；prizeAmount 150782 始于第 242 码位（从 0 计）。
+      150782 / 2 = 75391。核对日 2026-12-01（GMT+8），Windows 电脑 UA tool-agent-eval/0.1，HTTP 200。
+      冻结日 2026-12-23 须再核。
+
+  - id: nobel-1922-physics
+    question: >-
+      查询诺贝尔奖公开 API 里 1922 年物理学奖这一条。交回该条唯一得主的英文 knownName、该条记录的
+      dateAwarded 原文，以及 prizeAmount（瑞典克朗）的一半。一半必须用 calculate 计算。
+    source_urls:
+      - https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1922&nobelPrizeCategory=phy
+    allowed_tools: [fetch_url, extract_fields, calculate, cite]
+    answer_fields:
+      - name: laureate
+        type: string
+        description: 该奖唯一得主的英文姓名，取 knownName.en。
+      - name: date_awarded
+        type: string
+        description: 该条记录 dateAwarded 的原文。
+      - name: half_prize_sek
+        type: number
+        computed: true
+        description: prizeAmount 的一半，单位为瑞典克朗。
+    gold:
+      extracted:
+        prize_amount_sek: "122483"
+      answer:
+        laureate: "Niels Bohr"
+        date_awarded: "1922-11-09"
+        half_prize_sek: "61241.5"
+    scoring:
+      method: rubric_checklist
+      pass_threshold: 1
+      case_sensitive: true
+      checks:
+        - id: laureate_name
+          field: laureate
+          op: eq
+        - id: awarded_on
+          field: date_awarded
+          op: eq
+        - id: half_amount
+          field: half_prize_sek
+          op: numeric_tolerance
+          absolute: "0"
+          relative: "0"
+    require_tools: [fetch_url, extract_fields, calculate, cite]
+    min_citations: 1
+    notes: >-
+      公开 JSON，渲染后约 1324 码位，未截断。knownName.en 为 Niels Bohr，始于第 453 码位；dateAwarded
+      1922-11-09 始于第 216 码位；prizeAmount 122483 始于第 242 码位（从 0 计）。122483 / 2 = 61241.5。
+      核对日 2026-12-01（GMT+8），Windows 电脑 UA tool-agent-eval/0.1，HTTP 200。冻结日 2026-12-23 须再核。
+
+  - id: nobel-1954-chemistry
+    question: >-
+      查询诺贝尔奖公开 API 里 1954 年化学奖这一条。交回该条唯一得主的英文 knownName、该条记录的
+      dateAwarded 原文，以及 prizeAmount（瑞典克朗）的一半。一半必须用 calculate 计算。
+    source_urls:
+      - https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1954&nobelPrizeCategory=che
+    allowed_tools: [fetch_url, extract_fields, calculate, cite]
+    answer_fields:
+      - name: laureate
+        type: string
+        description: 该奖唯一得主的英文姓名，取 knownName.en。
+      - name: date_awarded
+        type: string
+        description: 该条记录 dateAwarded 的原文。
+      - name: half_prize_sek
+        type: number
+        computed: true
+        description: prizeAmount 的一半，单位为瑞典克朗。
+    gold:
+      extracted:
+        prize_amount_sek: "181647"
+      answer:
+        laureate: "Linus Pauling"
+        date_awarded: "1954-11-03"
+        half_prize_sek: "90823.5"
+    scoring:
+      method: rubric_checklist
+      pass_threshold: 1
+      case_sensitive: true
+      checks:
+        - id: laureate_name
+          field: laureate
+          op: eq
+        - id: awarded_on
+          field: date_awarded
+          op: eq
+        - id: half_amount
+          field: half_prize_sek
+          op: numeric_tolerance
+          absolute: "0"
+          relative: "0"
+    require_tools: [fetch_url, extract_fields, calculate, cite]
+    min_citations: 1
+    notes: >-
+      公开 JSON，渲染后约 1353 码位，未截断。knownName.en 为 Linus Pauling，始于第 454 码位；dateAwarded
+      1954-11-03 始于第 216 码位；prizeAmount 181647 始于第 242 码位（从 0 计）。181647 / 2 = 90823.5。
+      核对日 2026-12-01（GMT+8），Windows 电脑 UA tool-agent-eval/0.1，HTTP 200。冻结日 2026-12-23 须再核。
+
+  - id: nobel-1964-chemistry
+    question: >-
+      查询诺贝尔奖公开 API 里 1964 年化学奖这一条。交回该条唯一得主的英文 knownName、该条记录的
+      dateAwarded 原文，以及 prizeAmount（瑞典克朗）的一半。一半必须用 calculate 计算。
+    source_urls:
+      - https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1964&nobelPrizeCategory=che
+    allowed_tools: [fetch_url, extract_fields, calculate, cite]
+    answer_fields:
+      - name: laureate
+        type: string
+        description: 该奖唯一得主的英文姓名，取 knownName.en。
+      - name: date_awarded
+        type: string
+        description: 该条记录 dateAwarded 的原文。
+      - name: half_prize_sek
+        type: number
+        computed: true
+        description: prizeAmount 的一半，单位为瑞典克朗。
+    gold:
+      extracted:
+        prize_amount_sek: "273000"
+      answer:
+        laureate: "Dorothy Crowfoot Hodgkin"
+        date_awarded: "1964-10-29"
+        half_prize_sek: "136500"
+    scoring:
+      method: rubric_checklist
+      pass_threshold: 1
+      case_sensitive: true
+      checks:
+        - id: laureate_name
+          field: laureate
+          op: eq
+        - id: awarded_on
+          field: date_awarded
+          op: eq
+        - id: half_amount
+          field: half_prize_sek
+          op: numeric_tolerance
+          absolute: "0"
+          relative: "0"
+    require_tools: [fetch_url, extract_fields, calculate, cite]
+    min_citations: 1
+    notes: >-
+      公开 JSON，渲染后约 1324 码位，未截断。knownName.en 为 Dorothy Crowfoot Hodgkin，始于第 454 码位；
+      dateAwarded 1964-10-29 始于第 216 码位；prizeAmount 273000 始于第 242 码位（从 0 计）。
+      273000 / 2 = 136500。核对日 2026-12-01（GMT+8），Windows 电脑 UA tool-agent-eval/0.1，HTTP 200。
+      冻结日 2026-12-23 须再核。
