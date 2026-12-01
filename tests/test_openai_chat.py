@@ -26,6 +26,7 @@ from tool_agent_eval.openai_chat import (
     API_KEY_ENV,
     BASE_URL_ENV,
     DEFAULT_BASE_URL,
+    USER_AGENT,
     OpenAIChatAdapter,
     adapter_from_env,
     reply_text,
@@ -103,6 +104,18 @@ def test_request_carries_temperature_0_and_model():
     assert body["model"] == MODEL
     assert call["headers"]["Authorization"] == f"Bearer {KEY}"
     assert call["headers"]["Content-Type"] == "application/json"
+    assert call["headers"]["User-Agent"] == USER_AGENT
+
+
+def test_every_request_carries_the_same_browser_user_agent():
+    t = FakeTransport([text_resp("{}"), text_resp("{}")])
+    a = adapter(t)
+    a.complete(task_messages())
+    a.complete(task_messages())
+    agents = [c["headers"].get("User-Agent") for c in t.calls]
+    assert agents == [USER_AGENT, USER_AGENT]
+    assert USER_AGENT.startswith("Mozilla/5.0 ") and "Chrome/" in USER_AGENT
+    assert not USER_AGENT.startswith("Python-urllib") and "urllib" not in USER_AGENT.lower()
 
 
 @pytest.mark.parametrize("base", [None, "", "   ", "\t\n"])
@@ -401,12 +414,41 @@ def test_urllib_transport_posts_and_returns_http_errors(monkeypatch):
         return _Resp(b'{"ok": 1}')
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-    headers = {"Authorization": "Bearer k", "Content-Type": "application/json"}
+    headers = {"Authorization": "Bearer k", "Content-Type": "application/json", "User-Agent": USER_AGENT}
     assert urllib_transport(OFFICIAL_URL, headers, b"{}", 7) == (200, b'{"ok": 1}')
     assert urllib_transport(OFFICIAL_URL, headers, b"{}", 7) == (401, b'{"error": "no"}')
     req, timeout = seen[0]
     assert req.get_method() == "POST" and req.full_url == OFFICIAL_URL and req.data == b"{}" and timeout == 7
     assert req.get_header("Authorization") == "Bearer k"
+    # urllib.request.Request stores header names via str.capitalize().
+    assert req.get_header("User-agent") == USER_AGENT
+
+
+def test_adapter_through_urllib_transport_sends_browser_user_agent(monkeypatch):
+    """The real ``urllib_transport`` (``urlopen`` faked): the ``Request`` built
+    for the adapter carries ``USER_AGENT``, so urllib's opener never adds its
+    default ``Python-urllib/3.x`` (it only fills in a missing User-agent)."""
+    seen = []
+
+    def fake_urlopen(req, timeout):
+        seen.append(req)
+        return _Resp(json.dumps(text_resp("{}")[1]).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    a = adapter_from_env(MODEL, ENV)
+    assert a._transport is None  # the official default transport is used
+    a.complete(task_messages())
+    (req,) = seen
+    assert req.has_header("User-agent") and req.get_header("User-agent") == USER_AGENT
+    assert req.get_header("User-Agent") is None  # urllib's own key spelling, asserted as is
+
+    # What urllib's opener would put on the wire: no default UA is added.
+    opener = urllib.request.build_opener()
+    assert any(k == "User-agent" and v.startswith("Python-urllib") for k, v in opener.addheaders)
+    handler = next(h for h in opener.handlers if isinstance(h, urllib.request.HTTPSHandler))
+    handler.do_request_(req)
+    agents = [v for k, v in req.header_items() if k.lower() == "user-agent"]
+    assert agents == [USER_AGENT]
 
 
 def test_default_transport_is_urllib():
