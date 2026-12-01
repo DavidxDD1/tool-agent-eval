@@ -735,6 +735,35 @@ def test_https_transport_read_failure_is_network_error(raw):
     assert rec.error == "network_error"
 
 
+# P3: http.client raises a bare ValueError ("read length must be non-negative
+# or -1") for a negative chunk size. It must become a network_error record,
+# not an exception escaping prefetch(). The other malformed chunked bodies
+# guard against regressions in the same read path.
+CHUNKED_HEAD = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        b"-5\r\nhello\r\n0\r\n\r\n",
+        b"zz\r\nhello\r\n0\r\n\r\n",
+        b"\r\n",
+        b"10\r\nhello",
+    ],
+    ids=["negative-chunk-size", "non-hex-chunk-size", "empty-chunk-size", "truncated-chunk"],
+)
+def test_https_transport_malformed_chunked_body_is_network_error(chunks):
+    raw = CHUNKED_HEAD + chunks
+    t, tls, *_ = transport_with(raw)  # production HTTPSTransport over a fake socket
+    with pytest.raises(TransportError) as e:
+        t(make_request())
+    assert e.value.stage == "read" and tls.closed is True
+
+    rec, body = prefetch("t-item", URL, resolver=FakeResolver(), transport=transport_with(raw)[0])
+    assert_failed((rec, body), "network_error")
+    assert rec.ok is False and rec.final_url is None
+
+
 def test_https_transport_reset_during_read_is_network_error():
     t, *_ = transport_with(fail_read=ConnectionResetError())
     rec, _ = prefetch("t-item", URL, resolver=FakeResolver(), transport=t)

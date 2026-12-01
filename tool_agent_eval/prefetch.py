@@ -467,7 +467,10 @@ class HTTPSTransport:
                 return Response(resp.status, headers, body)
             except TimeoutError as e:
                 raise TransportTimeout("read") from e
-            except (http.client.HTTPException, OSError) as e:
+            except (http.client.HTTPException, OSError, ValueError) as e:
+                # ValueError: http.client lets some malformed framing through as
+                # a bare ValueError, e.g. a negative chunk size ("read length
+                # must be non-negative or -1"). Still a response read failure.
                 raise TransportError("read", str(e)) from e
         finally:
             if resp is not None:
