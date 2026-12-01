@@ -305,11 +305,11 @@ class OpenAIChatAdapter:
         status, raw = transport(self.url, headers, payload, self.timeout_s)
         data = _json_or_none(raw)
         if not 200 <= status < 300:
-            raise AdapterError(f"chat completions request failed: HTTP {status}{_error_detail(data, raw)}")
+            raise AdapterError(f"chat completions request failed: HTTP {status}{_error_detail(data, raw, self._api_key)}")
         if not isinstance(data, dict):
             raise AdapterError("chat completions response is not a JSON object")
         if isinstance(data.get("error"), dict):
-            raise AdapterError(f"chat completions request failed{_error_detail(data, raw)}")
+            raise AdapterError(f"chat completions request failed{_error_detail(data, raw, self._api_key)}")
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise AdapterError("chat completions response has no choices")
@@ -326,7 +326,8 @@ def _json_or_none(raw: bytes) -> Any:
         return None
 
 
-def _error_detail(data: Any, raw: bytes) -> str:
+def _error_detail(data: Any, raw: bytes, secret: str) -> str:
+    """Redact first, then cut: a key straddling the cut must not leave its prefix behind."""
     err = data.get("error") if isinstance(data, dict) else None
     if isinstance(err, dict) and isinstance(err.get("message"), str):
         text = err["message"]
@@ -334,7 +335,7 @@ def _error_detail(data: Any, raw: bytes) -> str:
         text = err
     else:
         text = raw.decode("utf-8", "replace")
-    text = " ".join(text.split())[:_ERROR_DETAIL_CHARS]
+    text = " ".join(redact(text, secret).split())[:_ERROR_DETAIL_CHARS]
     return f": {text}" if text else ""
 
 

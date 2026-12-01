@@ -343,6 +343,29 @@ def test_key_redacted_from_http_error_body(tmp_path, monkeypatch):
     assert KEY not in out + err + _all_run_text(tmp_path)
 
 
+@pytest.mark.parametrize("before_cut", [12, 20, len(KEY) - 1])
+def test_key_straddling_error_detail_cut_leaves_no_prefix(tmp_path, monkeypatch, before_cut):
+    # The key starts ``before_cut`` characters before the 300-character detail cut, so
+    # truncating before redacting would leave a key prefix that ``replace`` cannot match.
+    lead = "Incorrect API key provided: "
+    start = openai_chat._ERROR_DETAIL_CHARS - before_cut
+    message = lead + "x" * (start - len(lead)) + KEY + " end"
+    assert message.index(KEY) == start
+    body = {"error": {"message": message}}
+    leaks = (KEY, KEY[:12])
+
+    with pytest.raises(AdapterError) as e:
+        adapter(FakeTransport([(401, body)])).complete(task_messages())
+    text = "".join(traceback.format_exception(e.value))
+    assert "HTTP 401" in text and "[REDACTED]" in text
+    assert not any(leak in text for leak in leaks)
+
+    rc, out, err, *_ = _run(tmp_path, monkeypatch, ENV, FakeTransport([(401, body)]))
+    assert rc == 3 and "HTTP 401" in err and "[REDACTED]" in err
+    seen = out + err + _all_run_text(tmp_path)
+    assert not any(leak in seen for leak in leaks)
+
+
 def test_adapter_exception_text_and_repr_have_no_key():
     a = adapter(FakeTransport([ValueError(f"oops {KEY}")]))
     assert KEY not in repr(a) and KEY not in str(vars(a).get("model"))
