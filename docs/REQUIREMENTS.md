@@ -244,7 +244,7 @@ HTML 按 HTML5 解析，并按下面的顺序得到文本：
 
 工具结果以角色 `tool` 的 JSON 消息追加到对话，其中包含 `ok`，以及第 4 节的输出或 `error`。`fetch_url` 返回给模型的 `text` 只到 `model_text_chars` 个码位，规则见第 4.1 节。报告不嵌入这段正文。
 
-适配器接口为：给定消息列表，返回一段文本。温度固定为 0。环境变量 `TOOL_AGENT_EVAL_MODEL` 提供写入报告的模型标识。现场运行和回放运行都需要模型；缺少模型配置时退出码为 3，不写官方报告，不更新 `runs/LATEST`。密钥只来自环境变量，不写入仓库、报告和轨迹。
+适配器接口为：给定消息列表，返回一段文本。v1 唯一的生产适配器使用 OpenAI 兼容的 Chat Completions 协议，且该协议必须支持 tool / function calling。温度固定为 0，请求里必须带上 temperature 0。环境变量 `TOOL_AGENT_EVAL_MODEL` 提供写入报告的模型标识。密钥只从环境变量 `OPENAI_API_KEY` 读取。接口地址从环境变量 `OPENAI_BASE_URL` 读取；未设置或为空时，使用官方 OpenAI 默认地址，不要在仓库中写死某一家兼容服务或国内厂商的地址。现场运行和回放运行都需要模型；缺少 `OPENAI_API_KEY` 或 `TOOL_AGENT_EVAL_MODEL` 时，退出码为 3，不写官方报告，不更新 `runs/LATEST`，不创建 run 目录。密钥不写入仓库、报告、轨迹和异常文本。
 
 v1 的题目按顺序逐题执行，不并行，以免同时压向同一公开主机，也便于阅读轨迹。
 
