@@ -143,14 +143,17 @@ def test_blank_model_env_exits_3(tmp_path):
     assert rc == 3 and _runs(tmp_path) == []
 
 
-def test_no_production_adapter_is_config_error(tmp_path):
+def test_production_adapter_without_key_is_config_error(tmp_path):
+    # The model env alone is not enough for the production adapter (§5.2):
+    # OPENAI_API_KEY is checked before mkdir and prefetch.
     suite = write_suite(tmp_path, [item()])
     fetch = FakePrefetch()
     rc, out, err, _ = _main(["--suite", str(suite)], tmp_path, factory=False, prefetch_fn=fetch)
-    assert rc == 3 and "no production chat adapter" in err
+    assert rc == 3 and "OPENAI_API_KEY" in err
     assert fetch.calls == [] and _runs(tmp_path) == []
     with pytest.raises(ConfigError):
         default_adapter("m", {})
+    assert default_adapter("m", {"OPENAI_API_KEY": "k"}).model == "m"
 
 
 def test_invalid_suite_exits_2_before_anything(tmp_path):
