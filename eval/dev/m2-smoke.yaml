@@ -1,0 +1,102 @@
+id: dev-m2-smoke
+version: 0.1.0
+frozen: false
+items:
+  - id: dev-rfc2324-418
+    question: >-
+      RFC 2324（HTCPCP/1.0）为状态码 418 规定的 reason phrase 是哪一段英文原文？
+      按 RFC 正文原样作答，保留大小写与标点。
+    source_urls:
+      - https://www.rfc-editor.org/rfc/rfc2324.txt
+    allowed_tools: [fetch_url, extract_fields, cite]
+    answer_fields:
+      - name: reason_phrase
+        type: string
+        description: RFC 2324 中状态码 418 的 reason phrase，英文原文，不含状态码数字。
+    gold:
+      answer:
+        reason_phrase: "I'm a teapot"
+    scoring:
+      method: exact_match
+      pass_threshold: 1
+      case_sensitive: true
+    require_tools: [fetch_url, extract_fields, cite]
+    min_citations: 1
+    notes: >-
+      纯文本页，第 2.3.2 节标题为 “2.3.2 418 I'm a teapot”。全文约 19.6 KB，落在 32000 码位的
+      text 前缀内。核对日 2026-12-01。
+
+  - id: dev-nobel-1911-chemistry
+    question: >-
+      查询诺贝尔奖公开 API 里 1911 年化学奖这一条。交回得主的英文 knownName、该条记录的
+      dateAwarded 原文，以及 prizeAmount（瑞典克朗）的一半。一半必须用 calculate 计算。
+    source_urls:
+      - https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1911&nobelPrizeCategory=che
+    allowed_tools: [fetch_url, extract_fields, calculate, cite]
+    answer_fields:
+      - name: laureate
+        type: string
+        description: 该奖得主的英文姓名，取 knownName.en。
+      - name: date_awarded
+        type: string
+        description: 该条记录 dateAwarded 的原文。
+      - name: half_prize_sek
+        type: number
+        computed: true
+        description: prizeAmount 的一半，单位为瑞典克朗。
+    gold:
+      extracted:
+        prize_amount_sek: "140695"
+      answer:
+        laureate: "Marie Curie"
+        date_awarded: "1911-11-07"
+        half_prize_sek: "70347.5"
+    scoring:
+      method: rubric_checklist
+      pass_threshold: 1
+      case_sensitive: true
+      checks:
+        - id: laureate_name
+          field: laureate
+          op: eq
+        - id: awarded_on
+          field: date_awarded
+          op: eq
+        - id: half_amount
+          field: half_prize_sek
+          op: numeric_tolerance
+          absolute: "0"
+          relative: "0"
+    require_tools: [fetch_url, extract_fields, calculate, cite]
+    min_citations: 1
+    notes: >-
+      2026-12-01 的 API 正文：knownName.en 为 Marie Curie，dateAwarded 为 1911-11-07，
+      prizeAmount 为 140695。140695 / 2 = 70347.5。
+
+  - id: dev-nobel-1918-physics
+    question: >-
+      查询诺贝尔奖公开 API 里 1918 年物理学奖这一条。交回得主的英文 knownName，以及该条记录的
+      dateAwarded 原文。注意颁发日期不一定落在奖项年份。
+    source_urls:
+      - https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1918&nobelPrizeCategory=phy
+    allowed_tools: [fetch_url, extract_fields, cite]
+    answer_fields:
+      - name: laureate
+        type: string
+        description: 该奖得主的英文姓名，取 knownName.en。
+      - name: date_awarded
+        type: string
+        description: 该条记录 dateAwarded 的原文。
+    gold:
+      answer:
+        laureate: "Max Planck"
+        date_awarded: "1919-11-13"
+    scoring:
+      method: field_set
+      pass_threshold: 1
+      case_sensitive: true
+    require_tools: [fetch_url, extract_fields, cite]
+    min_citations: 1
+    notes: >-
+      2026-12-01 的 API 正文：knownName.en 为 Max Planck，dateAwarded 为 1919-11-13
+      （奖项年份 1918，次年颁发）。
