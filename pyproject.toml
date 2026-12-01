@@ -6,13 +6,16 @@ build-backend = "setuptools.build_meta"
 name = "tool-agent-eval"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["html5lib>=1.1"]
+dependencies = ["html5lib>=1.1", "ruamel.yaml>=0.18"]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
 
 [tool.setuptools]
 packages = ["tool_agent_eval"]
+
+[tool.setuptools.package-data]
+tool_agent_eval = ["system_prompt.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
