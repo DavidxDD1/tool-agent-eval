@@ -24,6 +24,7 @@ ITEM_KEYS = (
     "citations",
     "tool_calls",
     "content_hashes",
+    "adapter_retries",
 )
 
 INVALID_REASONS = (

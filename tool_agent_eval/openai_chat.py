@@ -12,6 +12,17 @@ Configuration comes only from environment variables:
 Every request carries ``temperature`` 0. An endpoint that rejects it is an
 adapter error (runner exit code 3); the parameter is never dropped to retry.
 
+Transient failures of one request are retried (REQUIREMENTS §5.2): HTTP 429,
+500, 502, 503 and 504; a connection timeout or connection reset; and a 2xx
+whose body is an error object saying the server or upstream is overloaded.
+After the first failure at most 3 more attempts follow, after fixed backoffs
+of 2, 5 and 15 seconds (``Retry-After`` is not used). Every attempt sends the
+same request bytes. Nothing else is retried: other 4xx, other 5xx, a read
+timeout and other 2xx error objects fail at once. Retries stay inside the
+item's ``item_timeout_s`` wall clock; when the next backoff would reach its
+end, the adapter raises :class:`~tool_agent_eval.agent.AdapterTimeout` and the
+item is a timeout, not a runner error. Retries exhausted is an adapter error.
+
 The loop's contract stays "message list in, one text out". Inside, this
 adapter maps between the loop's §5.2 messages and native function calling:
 
@@ -29,14 +40,16 @@ The key never appears in a message, trace, report, error text or ``repr``.
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlsplit
 
-from .agent import TEMPERATURE, AdapterError, ConfigError, Message, parse_reply
+from .agent import TEMPERATURE, AdapterError, AdapterTimeout, ConfigError, Message, parse_reply
 from .tools import LIMITS, TOOL_NAMES
 
 API_KEY_ENV = "OPENAI_API_KEY"
@@ -54,8 +67,29 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
-# (url, headers, body, timeout_s) -> (http status, response body)
+# Transient failures (REQUIREMENTS §5.2). Anything not listed is not retried.
+RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+# Waits before retry 1, 2 and 3. Fixed: Retry-After is ignored.
+RETRY_BACKOFF_S = (2, 5, 15)
+_OVERLOADED = re.compile(r"(?i)overload|过载")
+
+# (url, headers, body, timeout_s) -> (http status, response body).
+# A transport raises TransientConnectionError for a connection timeout or a
+# connection reset; anything else it raises is not retried.
 Transport = Callable[[str, Mapping[str, str], bytes, float], tuple[int, bytes]]
+
+
+class TransientConnectionError(OSError):
+    """A connection timeout or connection reset: retried by the adapter.
+
+    ``kind`` is ``"connect_timeout"`` or ``"connection_reset"``. A timeout
+    after the connection is up (waiting for or reading the response) is not
+    one of these.
+    """
+
+    def __init__(self, kind: str, detail: str = ""):
+        super().__init__(f"{kind}: {detail}" if detail else kind)
+        self.kind = kind
 
 
 # --------------------------------------------------------------------------
@@ -225,17 +259,75 @@ def reply_text(message: Mapping[str, Any]) -> str:
 # --------------------------------------------------------------------------
 
 
+def _marking_connect(base: type[http.client.HTTPConnection]) -> type[http.client.HTTPConnection]:
+    """``base`` whose ``connect`` (TCP, proxy tunnel, TLS handshake) reports a
+    timeout or reset as :class:`TransientConnectionError`, so it can be told
+    apart from a timeout while waiting for the response."""
+
+    class Conn(base):  # type: ignore[valid-type, misc]
+        def connect(self) -> None:
+            try:
+                super().connect()
+            except TimeoutError as e:
+                raise TransientConnectionError("connect_timeout", repr(e)) from e
+            except ConnectionResetError as e:
+                raise TransientConnectionError("connection_reset", repr(e)) from e
+
+    Conn.__name__ = Conn.__qualname__ = f"ConnectMarking{base.__name__}"
+    return Conn
+
+
+_HTTPConnection = _marking_connect(http.client.HTTPConnection)
+_HTTPSConnection = _marking_connect(http.client.HTTPSConnection)
+
+
+class _HTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_HTTPConnection, req)
+
+
+class _HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_HTTPSConnection, req, context=self._context)  # type: ignore[attr-defined]
+
+
+def _open(req: urllib.request.Request, timeout: float) -> Any:
+    """``urlopen`` with the default handlers (proxies from the environment
+    included), except that connect failures are marked."""
+    return urllib.request.build_opener(_HTTPHandler, _HTTPSHandler).open(req, timeout=timeout)
+
+
 def urllib_transport(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
-    """POST ``body``; an HTTP error status is returned, not raised."""
+    """POST ``body``; an HTTP error status is returned, not raised.
+
+    Raises :class:`TransientConnectionError` for a connection timeout or a
+    connection reset (``http.client.RemoteDisconnected``, a close without any
+    response, is not counted as a reset). A timeout after connecting is raised
+    as :class:`TimeoutError`; other failures propagate unchanged.
+    """
     req = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open(req, timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as e:
         try:
             return e.code, e.read()
         finally:
             e.close()
+    except urllib.error.URLError as e:
+        # urllib wraps failures before the response (connect, send) in URLError.
+        reason = e.reason
+        if isinstance(reason, TransientConnectionError):
+            raise reason from None
+        if isinstance(reason, ConnectionResetError) and not isinstance(reason, http.client.RemoteDisconnected):
+            raise TransientConnectionError("connection_reset", repr(reason)) from None
+        if isinstance(reason, TimeoutError):
+            raise TimeoutError(f"timed out after connecting: {reason!r}") from None
+        raise
+    except http.client.RemoteDisconnected:
+        raise
+    except ConnectionResetError as e:
+        raise TransientConnectionError("connection_reset", repr(e)) from None
 
 
 default_transport: Transport = urllib_transport
@@ -273,12 +365,16 @@ class OpenAIChatAdapter:
         *,
         transport: Transport | None = None,
         timeout_s: float = REQUEST_TIMEOUT_S,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
     ):
         self.model = model
         self.url = completions_url(base_url)
         self.timeout_s = timeout_s
         self._api_key = api_key
         self._transport = transport
+        self._clock = clock
+        self._sleep = sleep
 
     def __repr__(self) -> str:
         return f"OpenAIChatAdapter(model={self.model!r}, url={self.url!r})"
@@ -295,14 +391,39 @@ class OpenAIChatAdapter:
         return body
 
     def complete(self, messages: Sequence[Message]) -> str:
+        """One reply; retries are bounded by ``timeout_s`` from now."""
+        return self.complete_within(messages, self.timeout_s, lambda record: None)
+
+    def complete_within(
+        self,
+        messages: Sequence[Message],
+        budget_s: float,
+        on_retry: Callable[[dict[str, Any]], None],
+    ) -> str:
+        """One reply, with transient failures retried inside ``budget_s``
+        seconds (the time left on the item's wall clock).
+
+        ``on_retry`` gets one record per failed, retryable attempt:
+        ``attempt`` (1-based), ``status`` (HTTP status or ``None``), ``error``
+        (redacted, then cut like other error details), ``outcome`` (``retry``,
+        ``timeout`` or ``exhausted``) and ``backoff_s``. Raises
+        :class:`AdapterTimeout` when the budget leaves no room for another
+        attempt, :class:`AdapterError` for anything else that fails.
+        """
         try:
-            return self._complete(messages)
+            return self._complete(messages, budget_s, on_retry)
+        except AdapterTimeout:
+            raise
         except AdapterError as e:
             raise AdapterError(redact(str(e), self._api_key)) from None
         except Exception as e:  # anything else: report the type and redacted text only
             raise AdapterError(redact(f"chat completions request failed: {e!r}", self._api_key)) from None
 
-    def _complete(self, messages: Sequence[Message]) -> str:
+    def _complete(
+        self, messages: Sequence[Message], budget_s: float, on_retry: Callable[[dict[str, Any]], None]
+    ) -> str:
+        deadline = self._clock() + budget_s
+        # Built once: every attempt sends exactly these bytes (temperature 0 included).
         payload = json.dumps(self.request_body(messages), ensure_ascii=False).encode("utf-8")
         headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -311,14 +432,62 @@ class OpenAIChatAdapter:
             "User-Agent": USER_AGENT,
         }
         transport = self._transport or default_transport
-        status, raw = transport(self.url, headers, payload, self.timeout_s)
+        attempt = 0
+        while True:
+            attempt += 1
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise AdapterTimeout(f"item wall clock ran out before attempt {attempt}")
+            try:
+                return self._attempt(transport, headers, payload, min(self.timeout_s, remaining))
+            except _Transient as t:
+                failure = t
+            except TimeoutError as e:  # after connecting: never retried
+                if self._clock() >= deadline:
+                    raise AdapterTimeout(f"item wall clock ran out during attempt {attempt}") from None
+                raise AdapterError(f"chat completions request timed out (attempt {attempt}): {e!r}") from None
+            except AdapterError as e:
+                if attempt == 1:
+                    raise
+                raise AdapterError(f"{e} (attempt {attempt}, not retryable)") from None
+
+            record = {"attempt": attempt, "status": failure.status, "error": failure.detail}
+            retries_done = attempt - 1
+            if retries_done >= len(RETRY_BACKOFF_S):
+                on_retry({**record, "outcome": "exhausted", "backoff_s": None})
+                raise AdapterError(
+                    f"chat completions request failed after {attempt} attempts "
+                    f"({retries_done} retries exhausted): {failure.detail}"
+                )
+            backoff = RETRY_BACKOFF_S[retries_done]
+            if self._clock() + backoff >= deadline:
+                on_retry({**record, "outcome": "timeout", "backoff_s": None})
+                raise AdapterTimeout(
+                    f"item wall clock leaves no room for retry {retries_done + 1} "
+                    f"after a {backoff} s backoff; last failure: {failure.detail}"
+                )
+            on_retry({**record, "outcome": "retry", "backoff_s": backoff})
+            self._sleep(backoff)
+
+    def _attempt(self, transport: Transport, headers: Mapping[str, str], payload: bytes, timeout: float) -> str:
+        """One request. Raises :class:`_Transient` for a retryable failure."""
+        try:
+            status, raw = transport(self.url, headers, payload, timeout)
+        except TransientConnectionError as e:
+            raise _Transient(None, _clip(redact(str(e), self._api_key))) from None
         data = _json_or_none(raw)
         if not 200 <= status < 300:
-            raise AdapterError(f"chat completions request failed: HTTP {status}{_error_detail(data, raw, self._api_key)}")
+            detail = f"HTTP {status}{_error_detail(data, raw, self._api_key)}"
+            if status in RETRY_STATUSES:
+                raise _Transient(status, detail)
+            raise AdapterError(f"chat completions request failed: {detail}")
         if not isinstance(data, dict):
             raise AdapterError("chat completions response is not a JSON object")
         if isinstance(data.get("error"), dict):
-            raise AdapterError(f"chat completions request failed{_error_detail(data, raw, self._api_key)}")
+            detail = _error_detail(data, raw, self._api_key)
+            if _is_overloaded(data["error"]):
+                raise _Transient(status, f"HTTP {status} error object{detail}")
+            raise AdapterError(f"chat completions request failed{detail}")
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise AdapterError("chat completions response has no choices")
@@ -326,6 +495,24 @@ class OpenAIChatAdapter:
         if not isinstance(message, dict):
             raise AdapterError("chat completions response has no message")
         return reply_text(message)
+
+
+class _Transient(Exception):
+    """A failed attempt that §5.2 allows to retry; ``detail`` is already redacted."""
+
+    def __init__(self, status: int | None, detail: str):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+def _is_overloaded(err: Mapping[str, Any]) -> bool:
+    """A 2xx error object that says the server or upstream is overloaded."""
+    return any(isinstance(err.get(k), str) and _OVERLOADED.search(err[k]) for k in ("message", "type", "code"))
+
+
+def _clip(text: str) -> str:
+    return " ".join(text.split())[:_ERROR_DETAIL_CHARS]
 
 
 def _json_or_none(raw: bytes) -> Any:
@@ -344,7 +531,7 @@ def _error_detail(data: Any, raw: bytes, secret: str) -> str:
         text = err
     else:
         text = raw.decode("utf-8", "replace")
-    text = " ".join(redact(text, secret).split())[:_ERROR_DETAIL_CHARS]
+    text = _clip(redact(text, secret))
     return f": {text}" if text else ""
 
 

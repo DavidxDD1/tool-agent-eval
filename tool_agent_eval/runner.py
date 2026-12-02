@@ -29,9 +29,11 @@ written; 2 suite validation failed (nothing written, no run directory); 3
 configuration or runner error, e.g. no ``TOOL_AGENT_EVAL_MODEL``, no
 ``OPENAI_API_KEY`` for the production adapter, unknown ``--item``, unreadable
 ``--baseline`` / ``--replay`` run (all checked before the run directory exists
-or anything is prefetched), or an adapter failure mid-run (the reports are then
+or anything is prefetched), or an adapter failure mid-run, i.e. transient
+retries exhausted or an error that is not retried (the reports are then
 written with ``complete: false``, ``official: false``). Exit 3 never updates
-``runs/LATEST``.
+``runs/LATEST``. Retries stopped because the item's wall clock ran out make
+that item a timeout (``no_answer``), not exit 3.
 """
 
 from __future__ import annotations
@@ -272,6 +274,12 @@ def _grade_item(
         # No page text: only step, name, ok, error.
         "tool_calls": [
             {"step": c["step"], "name": c["name"], "ok": c["ok"], "error": c["error"]} for c in tools.trace
+        ],
+        # Transient adapter failures retried within a step (§5.2); no key, no page text.
+        "adapter_retries": [
+            {k: e[k] for k in ("step", "attempt", "status", "error", "outcome", "backoff_s")}
+            for e in result.events
+            if e["kind"] == "adapter_retry"
         ],
         "content_hashes": [
             {

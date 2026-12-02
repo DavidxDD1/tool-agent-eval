@@ -35,6 +35,7 @@ def _item(id, passed, ft=None, detail=None, score=None):
         "citations": [],
         "tool_calls": [],
         "content_hashes": [],
+        "adapter_retries": [],
     }
 
 
