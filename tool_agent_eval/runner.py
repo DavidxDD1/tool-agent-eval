@@ -29,9 +29,11 @@ written; 2 suite validation failed (nothing written, no run directory); 3
 configuration or runner error, e.g. no ``TOOL_AGENT_EVAL_MODEL``, no
 ``OPENAI_API_KEY`` for the production adapter, unknown ``--item``, unreadable
 ``--baseline`` / ``--replay`` run (all checked before the run directory exists
-or anything is prefetched), or an adapter failure mid-run (the reports are then
+or anything is prefetched), or an adapter failure mid-run, i.e. transient
+retries exhausted or an error that is not retried (the reports are then
 written with ``complete: false``, ``official: false``). Exit 3 never updates
-``runs/LATEST``.
+``runs/LATEST``. Retries stopped because the item's wall clock ran out make
+that item a timeout (``no_answer``), not exit 3.
 """
 
 from __future__ import annotations
@@ -273,6 +275,12 @@ def _grade_item(
         "tool_calls": [
             {"step": c["step"], "name": c["name"], "ok": c["ok"], "error": c["error"]} for c in tools.trace
         ],
+        # Transient adapter failures retried within a step (§5.2); no key, no page text.
+        "adapter_retries": [
+            {k: e[k] for k in ("step", "attempt", "status", "error", "outcome", "backoff_s")}
+            for e in result.events
+            if e["kind"] == "adapter_retry"
+        ],
         "content_hashes": [
             {
                 "url": url,
@@ -282,6 +290,16 @@ def _grade_item(
             for url, r in zip(item["source_urls"], records)
         ],
     }
+
+
+def attempt_lines(item_id: str, attempts: Sequence[Mapping[str, Any]]) -> list[str]:
+    """One line per adapter attempt of the failed item: attempt, status
+    (``null`` when there was no HTTP status) and the already redacted error."""
+    return [
+        f"item {item_id} attempt {a['attempt']} status {json.dumps(a['status'])} "
+        f"error {json.dumps(a['error'], ensure_ascii=False)}"
+        for a in attempts
+    ]
 
 
 def run_item(
@@ -405,6 +423,7 @@ def main(
     fetch = prefetch_fn or prefetch
     snapshots = replay.snapshots() if replay is not None else None
     failure: str | None = None
+    failure_lines: list[str] = []
     try:
         for item in items:  # one at a time, never in parallel (§5.2)
             if snapshots is None:
@@ -416,6 +435,8 @@ def main(
             results.append(summary)
     except AdapterError as e:
         failure = str(e)
+        # The item has no report entry; its per-attempt record goes out with the error (§5.2).
+        failure_lines = attempt_lines(item["id"], e.attempts)
 
     complete = failure is None and len(results) == len(items)
     official = official_eligible and complete
@@ -450,6 +471,8 @@ def main(
 
     if failure is not None:
         print(f"runner error: {failure}", file=err)
+        for line in failure_lines:
+            print(f"runner error: {line}", file=err)
         return 3
 
     if official and complete:

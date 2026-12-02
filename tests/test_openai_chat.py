@@ -164,13 +164,15 @@ def test_temperature_rejected_is_adapter_error_without_retry():
         (200, b"not json"),
         (200, {"choices": []}),
         (200, {"choices": [{"message": None}]}),
-        (200, {"error": {"message": "overloaded"}}),
-        (500, b""),
+        (200, {"error": {"message": "invalid request"}}),
+        (501, b""),
     ],
 )
 def test_bad_responses_are_adapter_errors(resp):
+    t = FakeTransport([resp])
     with pytest.raises(AdapterError):
-        adapter(FakeTransport([resp])).complete(task_messages())
+        adapter(t).complete(task_messages())
+    assert len(t.calls) == 1  # none of these is retried
 
 
 # --------------------------------------------------------------------------
@@ -391,7 +393,7 @@ def test_adapter_exception_text_and_repr_have_no_key():
 
 
 # --------------------------------------------------------------------------
-# The standard-library transport (urlopen replaced: no network)
+# The standard-library transport (opener or socket replaced: no network)
 # --------------------------------------------------------------------------
 
 
@@ -408,13 +410,13 @@ class _Resp(io.BytesIO):
 def test_urllib_transport_posts_and_returns_http_errors(monkeypatch):
     seen = []
 
-    def fake_urlopen(req, timeout):
+    def fake_open(req, timeout):
         seen.append((req, timeout))
         if len(seen) == 2:
             raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b'{"error": "no"}'))
         return _Resp(b'{"ok": 1}')
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(openai_chat, "_open", fake_open)
     headers = {"Authorization": "Bearer k", "Content-Type": "application/json", "User-Agent": USER_AGENT}
     assert urllib_transport(OFFICIAL_URL, headers, b"{}", 7) == (200, b'{"ok": 1}')
     assert urllib_transport(OFFICIAL_URL, headers, b"{}", 7) == (401, b'{"error": "no"}')
@@ -426,16 +428,16 @@ def test_urllib_transport_posts_and_returns_http_errors(monkeypatch):
 
 
 def test_adapter_through_urllib_transport_sends_browser_user_agent(monkeypatch):
-    """The real ``urllib_transport`` (``urlopen`` faked): the ``Request`` built
+    """The real ``urllib_transport`` (its opener call faked): the ``Request`` built
     for the adapter carries ``USER_AGENT``, so urllib's opener never adds its
     default ``Python-urllib/3.x`` (it only fills in a missing User-agent)."""
     seen = []
 
-    def fake_urlopen(req, timeout):
+    def fake_open(req, timeout):
         seen.append(req)
         return _Resp(json.dumps(text_resp("{}")[1]).encode())
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(openai_chat, "_open", fake_open)
     a = adapter_from_env(MODEL, ENV)
     assert a._transport is None  # the official default transport is used
     a.complete(task_messages())

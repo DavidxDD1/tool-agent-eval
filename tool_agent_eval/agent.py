@@ -9,7 +9,10 @@ builds; ``fetch_url`` there only reads the runner's prefetch record.
 
 One step is one model round trip. The loop stops at a structurally valid
 ``final``, after ``max_steps`` steps, or when the ``item_timeout_s`` wall
-clock runs out (prefetch is not part of it).
+clock runs out (prefetch is not part of it). An adapter's transient retries
+happen inside one call, within the time left on that clock: they are not
+steps, add nothing to the conversation, and are recorded as ``adapter_retry``
+events.
 """
 
 from __future__ import annotations
@@ -118,7 +121,45 @@ class ConfigError(Exception):
 
 
 class AdapterError(Exception):
-    """The adapter failed to produce a reply (runner exit code 3)."""
+    """The adapter failed to produce a reply (runner exit code 3).
+
+    ``attempts`` is the step's per-attempt record when the adapter made
+    requests before failing (retries exhausted, or a failure it does not
+    retry): one ``{"attempt", "status", "error"}`` per attempt, every attempt
+    of the step included, ``error`` already redacted and then cut. The run
+    stops without a report entry for that item, so the runner prints these
+    records with its error (REQUIREMENTS §5.2).
+    """
+
+    def __init__(self, message: str = "", *, attempts: Sequence[Mapping[str, Any]] = ()):
+        super().__init__(message)
+        self.attempts: tuple[dict[str, Any], ...] = tuple(dict(a) for a in attempts)
+
+
+class AdapterTimeout(Exception):
+    """The adapter stopped retrying because the item's wall clock ran out.
+
+    Not an :class:`AdapterError`: the item ends as a timeout (``no_answer``,
+    detail ``timeout``) and the run continues (REQUIREMENTS §5.2, §7.1).
+    """
+
+
+class BudgetedChatAdapter(ChatAdapter, Protocol):
+    """Optional extension of :class:`ChatAdapter` for adapters that retry.
+
+    ``complete_within`` is ``complete`` with the time left on the item's
+    wall clock, so retries stay inside ``item_timeout_s``, and a callback that
+    receives one trace record per failed, retryable attempt. It raises
+    :class:`AdapterTimeout` when the item's wall clock does not leave room for
+    another attempt. Adapters without it are called through ``complete``.
+    """
+
+    def complete_within(
+        self,
+        messages: Sequence[Message],
+        budget_s: float,
+        on_retry: Callable[[dict[str, Any]], None],
+    ) -> str: ...
 
 
 def model_from_env(environ: Mapping[str, str]) -> str:
@@ -195,14 +236,29 @@ def parse_reply(text: str) -> dict[str, Any] | None:
 _NO_REPLY = object()
 
 
-def _complete_within(adapter: ChatAdapter, messages: list[Message], seconds: float) -> Any:
-    """Call the adapter, giving up after ``seconds`` of real time."""
+def _complete_within(
+    adapter: ChatAdapter,
+    messages: list[Message],
+    seconds: float,
+    retries: list[dict[str, Any]] | None = None,
+) -> Any:
+    """Call the adapter, giving up after ``seconds`` of real time.
+
+    An adapter with ``complete_within`` gets ``seconds`` as its budget and
+    appends its retry records to ``retries``. Its retries stay inside this one
+    call: they are not steps and add nothing to ``messages``.
+    """
     box: dict[str, Any] = {}
     snapshot = [dict(m) for m in messages]
+    budgeted = getattr(adapter, "complete_within", None)
+    sink = retries if retries is not None else []
 
     def run() -> None:
         try:
-            box["text"] = adapter.complete(snapshot)
+            if callable(budgeted):
+                box["text"] = budgeted(snapshot, max(seconds, 0.0), sink.append)
+            else:
+                box["text"] = adapter.complete(snapshot)
         except BaseException as e:  # handed to the caller below
             box["error"] = e
 
@@ -211,8 +267,12 @@ def _complete_within(adapter: ChatAdapter, messages: list[Message], seconds: flo
     worker.join(max(seconds, 0.0))
     if worker.is_alive():
         return _NO_REPLY
+    if isinstance(box.get("error"), AdapterTimeout):
+        return _NO_REPLY  # retries stopped by the item's wall clock: a timeout, not exit 3
     if "error" in box:
-        raise AdapterError(f"adapter call failed: {box['error']!r}") from box["error"]
+        e = box["error"]
+        attempts = e.attempts if isinstance(e, AdapterError) else ()
+        raise AdapterError(f"adapter call failed: {e!r}", attempts=attempts) from e
     return box["text"]
 
 
@@ -236,7 +296,14 @@ def run_agent(
         if remaining <= 0:
             result.timeout = True
             break
-        reply = _complete_within(adapter, messages, remaining)
+        retries: list[dict[str, Any]] = []
+        try:
+            reply = _complete_within(adapter, messages, remaining, retries)
+        finally:
+            # Only what was recorded before the loop stops waiting for this call.
+            result.events.extend(
+                {"step": result.steps + 1, "kind": "adapter_retry", **r} for r in list(retries)
+            )
         if reply is _NO_REPLY or clock() > deadline:
             result.timeout = True  # a reply after the deadline is not used
             break
