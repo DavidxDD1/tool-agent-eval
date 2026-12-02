@@ -1,20 +1,37 @@
 """Evaluation entry point: ``python -m tool_agent_eval.runner --suite <path>``.
 
-M2 scope: this runs the dev set (``eval/dev/*.yaml``) live, item by item, to
-exercise the agent loop. For each item the runner first prefetches every
-``source_urls`` entry (§7.2), saves the bytes under
-``runs/<run_id>/snapshots/<content_hash>`` and the records in
-``runs/<run_id>/manifest.json``, then runs the model loop, whose
-``fetch_url`` only reads that prefetch record.
+This is the only evaluation entry (REQUIREMENTS §7.1). Comparison and replay
+are options of the same command:
 
-Not here yet (M4): ``report.json`` / ``report.md``, comparison, ``--replay`` /
-``--baseline`` and ``runs/LATEST``. A dev run is never official, prints a
-per-item summary (no success rate) and never touches ``runs/LATEST``.
+- ``--baseline runs/<run_id>/report.json``: compare against that report.
+- ``--replay <run_id>``: no network. ``fetch_url`` reads only the prefetch
+  records of that run and the snapshot bytes of its ``snapshot_source_run_id``
+  (§7.2). Without ``--baseline`` the replayed run is the baseline.
+- ``--item <id>`` (repeatable): debug filter; the run is then not official.
 
-Exit codes (§7.1): 0 every selected item has a result; 2 suite validation
-failed (nothing written); 3 configuration or runner error, e.g. no
-``TOOL_AGENT_EVAL_MODEL`` or, for the production adapter, no ``OPENAI_API_KEY``
-(both checked before the run directory exists or anything is prefetched).
+Live runs prefetch every ``source_urls`` entry of an item before that item's
+model loop, store bytes under ``runs/<run_id>/snapshots/<content_hash>`` and
+records in ``runs/<run_id>/manifest.json``. Every run that starts writes
+``runs/<run_id>/report.json`` and ``report.md``.
+
+A run is official only when the suite path is ``eval/frozen/v<version>.yaml``,
+the suite has ``frozen: true``, no ``--item`` was given and every item ran.
+Only an official, complete run updates ``runs/LATEST``, after both reports are
+written. An official run without ``--baseline`` / ``--replay`` compares itself
+with the report ``runs/LATEST`` points to, if that report is readable,
+complete and of the same suite bytes (same ``suite_version`` and
+``suite_sha256``); otherwise the comparison is ``no_previous_run``. Other non-official
+runs without ``--baseline`` / ``--replay`` (dev set, ``--item``) are not
+compared with ``runs/LATEST``.
+
+Exit codes (§7.1): 0 every selected item has a result and the reports are
+written; 2 suite validation failed (nothing written, no run directory); 3
+configuration or runner error, e.g. no ``TOOL_AGENT_EVAL_MODEL``, no
+``OPENAI_API_KEY`` for the production adapter, unknown ``--item``, unreadable
+``--baseline`` / ``--replay`` run (all checked before the run directory exists
+or anything is prefetched), or an adapter failure mid-run (the reports are then
+written with ``complete: false``, ``official: false``). Exit 3 never updates
+``runs/LATEST``.
 """
 
 from __future__ import annotations
@@ -25,6 +42,8 @@ import os
 import secrets
 import sys
 import time
+from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence, TextIO
@@ -41,11 +60,27 @@ from .agent import (
 )
 from .grader import grade
 from .prefetch import PrefetchResult, prefetch
+from .report import build_report, render_markdown
 from .suite import Suite, SuiteError, load_suite
-from .tools import LIMITS, ItemTools, LiveSnapshots, write_snapshot
+from .tools import (
+    LIMITS,
+    SNAPSHOT_ERRORS,
+    ItemTools,
+    LiveSnapshots,
+    PrefetchRecord,
+    ReplaySnapshots,
+    sha256_ref,
+    write_snapshot,
+)
 
 AdapterFactory = Callable[[str, Mapping[str, str]], ChatAdapter]
 PrefetchFn = Callable[[str, str], PrefetchResult]
+
+LATEST = "LATEST"
+
+
+class RunnerError(Exception):
+    """Configuration or runner error (exit code 3)."""
 
 
 def new_run_id(version: str, now: datetime | None = None) -> str:
@@ -53,15 +88,200 @@ def new_run_id(version: str, now: datetime | None = None) -> str:
     return f"{now.strftime('%Y%m%dT%H%M%SZ')}-{version}-{secrets.token_hex(4)}"
 
 
+def _utc(now: datetime) -> str:
+    return now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m tool_agent_eval.runner")
-    p.add_argument("--suite", required=True, help="eval/dev/<name>.yaml (M2: dev set only)")
-    p.add_argument("--item", action="append", default=[], help="run only this item id (debug filter)")
+    p.add_argument("--suite", required=True, help="eval/frozen/v<version>.yaml (official) or eval/dev/<name>.yaml")
+    p.add_argument("--item", action="append", default=[], help="run only this item id (debug filter; not official)")
+    p.add_argument("--baseline", help="compare against this runs/<run_id>/report.json")
+    p.add_argument("--replay", metavar="RUN_ID", help="replay the prefetch snapshots of runs/<RUN_ID>; no network")
     return p
 
 
 def _write_json(path: Path, data: Any) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+# --------------------------------------------------------------------------
+# Reading earlier runs
+# --------------------------------------------------------------------------
+
+
+def _run_dir(runs_dir: Path, run_id: Any, what: str) -> Path:
+    if not isinstance(run_id, str) or not run_id.strip() or run_id in (".", "..") or "/" in run_id or "\\" in run_id:
+        raise RunnerError(f"{what} is not a run id: {run_id!r}")
+    return runs_dir / run_id
+
+
+def _read_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+_BASELINE_KEYS = ("run_id", "suite_version", "suite_sha256", "n_passed", "n_total", "success_rate",
+                  "failure_taxonomy", "items")
+
+
+def _usable_report(data: Any) -> bool:
+    return (
+        isinstance(data, dict)
+        and data.get("complete") is True
+        and all(k in data for k in _BASELINE_KEYS)
+        and isinstance(data["items"], list)
+        and isinstance(data["n_total"], int)
+        and isinstance(data["n_passed"], int)
+        and isinstance(data["failure_taxonomy"], dict)
+    )
+
+
+def load_baseline(path: str | Path) -> dict[str, Any]:
+    """An explicitly named ``--baseline`` report; unusable is a runner error."""
+    try:
+        data = _read_json(Path(path))
+    except (OSError, ValueError) as e:
+        raise RunnerError(f"cannot read baseline report {path}: {e}") from None
+    if not _usable_report(data):
+        raise RunnerError(f"baseline report {path} is not a complete report.json")
+    return data
+
+
+def latest_baseline(runs_dir: Path, suite_version: str, suite_sha256: str) -> dict[str, Any] | None:
+    """The complete report ``runs/LATEST`` points to, if it is of the same
+    suite bytes (same ``suite_version`` and ``suite_sha256``); else ``None``.
+
+    §7.1: an official run without arguments compares itself automatically only
+    with a complete report of the same suite bytes; anything else is
+    ``no_previous_run``. Explicit ``--baseline`` / ``--replay`` are unaffected.
+    """
+    try:
+        run_id = (runs_dir / LATEST).read_text(encoding="utf-8").strip()
+        data = _read_json(_run_dir(runs_dir, run_id, "runs/LATEST") / "report.json")
+    except (OSError, ValueError, RunnerError):
+        return None
+    if not _usable_report(data):
+        return None
+    if data["suite_version"] != suite_version or data["suite_sha256"] != suite_sha256:
+        return None
+    return data
+
+
+@dataclass
+class ReplaySource:
+    replay_of: str
+    snapshot_source_run_id: str
+    records: list[dict[str, Any]]  # the replayed run's manifest records, as stored
+    snapshots_dir: Path
+    report: dict[str, Any] | None  # the replayed run's report, if usable
+
+    def snapshots(self) -> ReplaySnapshots:
+        return ReplaySnapshots(self.records, self.snapshots_dir)
+
+
+def load_replay(runs_dir: Path, replay_of: str) -> ReplaySource:
+    """Locate the manifest of ``runs/<replay_of>`` and the snapshot bytes of
+    its ``snapshot_source_run_id`` (copied along replay chains, §7.2)."""
+    run_dir = _run_dir(runs_dir, replay_of, "--replay")
+    try:
+        manifest = _read_json(run_dir / "manifest.json")
+    except (OSError, ValueError) as e:
+        raise RunnerError(f"cannot read manifest of replayed run {replay_of}: {e}") from None
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("records"), list) or not all(
+        isinstance(r, dict) for r in manifest["records"]
+    ):
+        raise RunnerError(f"manifest of replayed run {replay_of} has no records list")
+
+    try:
+        report = _read_json(run_dir / "report.json")
+    except (OSError, ValueError):
+        report = None
+    source = None
+    if isinstance(report, dict):
+        source = report.get("snapshot_source_run_id")
+    if source is None:
+        source = manifest.get("snapshot_source_run_id")
+    source_dir = _run_dir(runs_dir, source, f"snapshot_source_run_id of {replay_of}")
+    return ReplaySource(
+        replay_of=replay_of,
+        snapshot_source_run_id=source,
+        records=list(manifest["records"]),
+        snapshots_dir=source_dir / "snapshots",
+        report=report if _usable_report(report) else None,
+    )
+
+
+def replay_snapshot_complete(source: ReplaySource, suite_items: Sequence[Mapping[str, Any]]) -> bool:
+    """§7.3 snapshot conditions that do not depend on the model's calls:
+    the source run directory exists, every ``source_urls`` entry of every
+    suite item has exactly one manifest record, and every successful record's
+    bytes are there with the recorded hash. Recorded environment failures
+    (``ok: false``) are fine."""
+    if not source.snapshots_dir.parent.is_dir():
+        return False
+    counts = Counter((r.get("item_id"), r.get("requested_url")) for r in source.records)
+    for item in suite_items:
+        for url in item["source_urls"]:
+            if counts[(item["id"], url)] != 1:
+                return False
+    wanted = {(it["id"], u) for it in suite_items for u in it["source_urls"]}
+    for r in source.records:
+        if (r.get("item_id"), r.get("requested_url")) not in wanted or not r.get("ok"):
+            continue
+        try:
+            body = (source.snapshots_dir / str(r.get("content_hash"))).read_bytes()
+        except OSError:
+            return False
+        if sha256_ref(body) != r.get("content_hash"):
+            return False
+    return True
+
+
+# --------------------------------------------------------------------------
+# One item
+# --------------------------------------------------------------------------
+
+
+def _grade_item(
+    item: Mapping[str, Any],
+    tools: ItemTools,
+    adapter: ChatAdapter,
+    clock: Callable[[], float],
+    records: Sequence[PrefetchRecord | None],
+) -> dict[str, Any]:
+    result = run_agent(agent_task(item), tools, adapter, clock=clock)
+    graded = grade(
+        item,
+        result.final_fields,
+        tools.trace,
+        timeout=result.timeout,
+        invalid_final_submitted=result.invalid_final_submitted,
+    )
+    return {
+        "id": item["id"],
+        **graded.to_dict(),
+        "final_fields": result.final_fields,
+        "steps": result.steps,
+        "citations": list(tools.citations),
+        # No page text: only step, name, ok, error.
+        "tool_calls": [
+            {"step": c["step"], "name": c["name"], "ok": c["ok"], "error": c["error"]} for c in tools.trace
+        ],
+        "content_hashes": [
+            {
+                "url": url,
+                "content_hash": r.content_hash if r else None,
+                "truncated": r.truncated if r else None,
+            }
+            for url, r in zip(item["source_urls"], records)
+        ],
+    }
 
 
 def run_item(
@@ -71,41 +291,33 @@ def run_item(
     prefetch_fn: PrefetchFn,
     clock: Callable[[], float],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Prefetch, loop and grade one item. Returns (summary, manifest records)."""
+    """Live: prefetch every ``source_urls`` entry once, then loop and grade."""
     entries = []
     for url in item["source_urls"]:
         record, body = prefetch_fn(item["id"], url)
         if record.ok and body is not None:
             write_snapshot(run_dir / "snapshots", body)
         entries.append((record, body))
-
     tools = ItemTools(item, LiveSnapshots(entries))
-    result = run_agent(agent_task(item), tools, adapter, clock=clock)
-    graded = grade(
-        item,
-        result.final_fields,
-        tools.trace,
-        timeout=result.timeout,
-        invalid_final_submitted=result.invalid_final_submitted,
-    )
-    summary = {
-        "id": item["id"],
-        "final_valid": result.final_fields is not None,
-        "final_fields": result.final_fields,
-        "steps": result.steps,
-        **graded.to_dict(),
-        "citations": list(tools.citations),
-        # No page text: only step, name, ok, error.
-        "tool_calls": [
-            {"step": c["step"], "name": c["name"], "ok": c["ok"], "error": c["error"]} for c in tools.trace
-        ],
-        "events": result.events,
-        "content_hashes": [
-            {"url": r.requested_url, "content_hash": r.content_hash, "truncated": r.truncated}
-            for r, _ in entries
-        ],
-    }
+    summary = _grade_item(item, tools, adapter, clock, [r for r, _ in entries])
     return summary, [r.to_manifest() for r, _ in entries]
+
+
+def replay_item(
+    item: Mapping[str, Any],
+    adapter: ChatAdapter,
+    snapshots: ReplaySnapshots,
+    clock: Callable[[], float],
+) -> dict[str, Any]:
+    """Replay: no prefetch, no network; ``fetch_url`` reads the source snapshots."""
+    tools = ItemTools(item, snapshots)
+    records = [snapshots.record(item["id"], url) for url in item["source_urls"]]
+    return _grade_item(item, tools, adapter, clock, records)
+
+
+# --------------------------------------------------------------------------
+# main
+# --------------------------------------------------------------------------
 
 
 def main(
@@ -116,6 +328,7 @@ def main(
     prefetch_fn: PrefetchFn | None = None,
     runs_dir: str | Path = "runs",
     clock: Callable[[], float] = time.monotonic,
+    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     out: TextIO | None = None,
     err: TextIO | None = None,
 ) -> int:
@@ -123,20 +336,13 @@ def main(
     environ = os.environ if environ is None else environ
     out = out or sys.stdout
     err = err or sys.stderr
+    runs_dir = Path(runs_dir)
 
     try:
         suite: Suite = load_suite(args.suite)
     except SuiteError as e:
         print(f"suite validation failed: {e}", file=err)
         return 2
-
-    if suite.kind != "dev":
-        print(
-            "runner error: frozen-suite runs need report.json/report.md and runs/LATEST (M4), "
-            "which are not implemented yet; M2 runs eval/dev/*.yaml only",
-            file=err,
-        )
-        return 3
 
     items = suite.items
     if args.item:
@@ -147,6 +353,11 @@ def main(
             return 3
         items = [it for it in items if it["id"] in set(args.item)]
 
+    # §7.1: path eval/frozen/v<version>.yaml (the loader enforces the file
+    # name for kind "frozen"), frozen: true, no item filter; plus every item
+    # ran, checked at the end.
+    official_eligible = suite.kind == "frozen" and suite.frozen is True and not args.item
+
     try:
         model = model_from_env(environ)
         adapter = (adapter_factory or default_adapter)(model, environ)
@@ -154,45 +365,121 @@ def main(
         print(f"configuration error: {e}", file=err)
         return 3
 
-    run_id = new_run_id(suite.version)
-    run_dir = Path(runs_dir) / run_id
+    try:
+        replay = load_replay(runs_dir, args.replay) if args.replay is not None else None
+        if args.baseline is not None:
+            baseline = load_baseline(args.baseline)
+        elif replay is not None:
+            baseline = replay.report
+        elif official_eligible:
+            baseline = latest_baseline(runs_dir, suite.version, suite.sha256)
+        else:
+            baseline = None
+    except RunnerError as e:
+        print(f"runner error: {e}", file=err)
+        return 3
+
+    started = now()
+    run_id = new_run_id(suite.version, started)
+    run_dir = runs_dir / run_id
     try:
         run_dir.mkdir(parents=True, exist_ok=False)
     except OSError as e:
         print(f"runner error: cannot create run directory {run_dir}: {e}", file=err)
         return 3
 
-    manifest: dict[str, Any] = {"run_id": run_id, "snapshot_source_run_id": run_id, "records": []}
-    summary: dict[str, Any] = {
-        "run_id": run_id,
-        "official": False,
-        "mode": "live",
-        "suite_id": suite.id,
-        "suite_version": suite.version,
-        "suite_sha256": suite.sha256,
-        "model": adapter.model,
-        "temperature": TEMPERATURE,
-        "limits": dict(LIMITS),
-        "complete": False,
-        "items": [],
-    }
+    if replay is None:
+        mode, replay_of, source_run_id = "live", None, run_id
+        manifest: dict[str, Any] = {"run_id": run_id, "snapshot_source_run_id": run_id, "records": []}
+    else:
+        mode, replay_of, source_run_id = "replay", replay.replay_of, replay.snapshot_source_run_id
+        manifest = {
+            "run_id": run_id,
+            "replay_of": replay_of,
+            "snapshot_source_run_id": source_run_id,
+            "records": list(replay.records),  # copied from the replayed run (§7.2)
+        }
+    _write_json(run_dir / "manifest.json", manifest)
+
+    results: list[dict[str, Any]] = []
     fetch = prefetch_fn or prefetch
+    snapshots = replay.snapshots() if replay is not None else None
+    failure: str | None = None
     try:
         for item in items:  # one at a time, never in parallel (§5.2)
-            item_summary, records = run_item(item, adapter, run_dir, fetch, clock)
-            manifest["records"].extend(records)
-            _write_json(run_dir / "manifest.json", manifest)
-            summary["items"].append(item_summary)
+            if snapshots is None:
+                summary, records = run_item(item, adapter, run_dir, fetch, clock)
+                manifest["records"].extend(records)
+                _write_json(run_dir / "manifest.json", manifest)
+            else:
+                summary = replay_item(item, adapter, snapshots, clock)
+            results.append(summary)
     except AdapterError as e:
-        _write_json(run_dir / "manifest.json", manifest)
-        _write_json(run_dir / "dev-summary.json", summary)
-        print(f"runner error: {e}", file=err)
+        failure = str(e)
+
+    complete = failure is None and len(results) == len(items)
+    official = official_eligible and complete
+    snapshot_complete = replay is not None and replay_snapshot_complete(replay, suite.items) and not any(
+        c["error"] in SNAPSHOT_ERRORS for r in results for c in r["tool_calls"]
+    )
+    report = build_report(
+        complete=complete,
+        official=official,
+        suite_id=suite.id,
+        suite_version=suite.version,
+        suite_sha256=suite.sha256,
+        run_id=run_id,
+        mode=mode,
+        replay_of=replay_of,
+        snapshot_source_run_id=source_run_id,
+        started_at=_utc(started),
+        finished_at=_utc(now()),
+        model=adapter.model,
+        temperature=TEMPERATURE,
+        limits=LIMITS,
+        items=results,
+        baseline=baseline,
+        snapshot_complete=snapshot_complete,
+    )
+    try:
+        _write_json(run_dir / "report.json", report)
+        (run_dir / "report.md").write_text(render_markdown(report), encoding="utf-8")
+    except OSError as e:
+        print(f"runner error: cannot write reports in {run_dir}: {e}", file=err)
         return 3
 
-    summary["complete"] = True
-    _write_json(run_dir / "manifest.json", manifest)
-    _write_json(run_dir / "dev-summary.json", summary)
-    print(json.dumps(summary, ensure_ascii=False, indent=2), file=out)
+    if failure is not None:
+        print(f"runner error: {failure}", file=err)
+        return 3
+
+    if official and complete:
+        try:
+            _write_atomic(runs_dir / LATEST, run_id + "\n")
+        except OSError as e:
+            print(f"runner error: cannot update {runs_dir / LATEST}: {e}", file=err)
+            return 3
+
+    comparison = report["comparison"]
+    print(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "official": official,
+                "complete": complete,
+                "mode": mode,
+                "n_passed": report["n_passed"],
+                "n_total": report["n_total"],
+                "success_rate": report["success_rate"],
+                "comparison_status": comparison["status"],
+                "invalid_reason": comparison["invalid_reason"],
+                "report_json": str(run_dir / "report.json"),
+                "report_md": str(run_dir / "report.md"),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        file=out,
+    )
     return 0
 
 

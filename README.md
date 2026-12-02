@@ -19,6 +19,30 @@ v1 的正式冻结集是 `eval/frozen/v1.0.0.yaml`（套件 `frozen-v1`，版本
 
 v1 的界面是命令行和报告文件。结论只来自运行器输出，不招募受访对象。
 
+## 运行评测
+
+官方全量运行：
+
+```bash
+python -m tool_agent_eval.runner --suite eval/frozen/v1.0.0.yaml
+```
+
+这是唯一评测入口。对比和回放是同一条命令的参数，不是第二个程序：
+
+- `--baseline runs/<run_id>/report.json`：指定对比对象
+- `--replay <run_id>`：不访问网络，`fetch_url` 只读该次运行所指向的预抓取快照。未同时给出 `--baseline` 时，对比对象就是被回放的那次运行。要得到可归因对比，就这样调用，不要再给一个不同的 `--baseline`
+- `--item <id>`：调试用单题过滤，可重复。加了它的运行不是官方运行
+
+运行前用环境变量配置模型与密钥（现场运行和回放运行都需要）：
+
+| 环境变量 | 说明 |
+| --- | --- |
+| `TOOL_AGENT_EVAL_MODEL` | 必填。模型标识，原样写入报告的 `model` |
+| `OPENAI_API_KEY` | 必填。生产适配器（OpenAI 兼容 Chat Completions）的密钥，只从这个环境变量读取，不写入仓库、报告或轨迹 |
+| `OPENAI_BASE_URL` | 可选。OpenAI 兼容接口地址；未设置或为空时使用官方默认地址 `https://api.openai.com/v1` |
+
+缺少 `TOOL_AGENT_EVAL_MODEL` 或 `OPENAI_API_KEY` 时退出码为 3，不创建运行目录。每次运行写出 `runs/<run_id>/report.json` 与 `runs/<run_id>/report.md`；只有官方且完整的运行更新 `runs/LATEST`。退出码与判定规则见 [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) 第 7 节。`.env` 与 `runs/*/snapshots/` 不提交进 git。
+
 ## 失败类型
 
 报告里的失败类型只使用下列锁定译名，不得改成第 7.4 节以外的说法。下表按报告中的排列顺序列出，不是判定顺序。含义以 [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) 第 5.4 节与第 7.4 节为准。

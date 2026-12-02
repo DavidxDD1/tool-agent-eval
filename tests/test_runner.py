@@ -1,5 +1,6 @@
-"""Dev-set entry point (REQUIREMENTS §5.2, §7.1, §7.2). Injected prefetch and
-scripted adapter: no network, no model."""
+"""Runner entry point on the dev set (REQUIREMENTS §5.2, §7.1, §7.2). Injected
+prefetch and scripted adapter: no network, no model. Frozen-suite, replay and
+comparison runs are in ``test_official_runs.py``."""
 
 from __future__ import annotations
 
@@ -52,7 +53,12 @@ def _main(argv, tmp_path, replies=GOOD_SCRIPT, environ=ENV, prefetch_fn=None, fa
 
 def _runs(tmp_path):
     d = tmp_path / "runs"
-    return sorted(d.iterdir()) if d.exists() else []
+    return sorted(p for p in d.iterdir() if p.is_dir()) if d.exists() else []
+
+
+def _report(tmp_path):
+    (run_dir,) = _runs(tmp_path)
+    return json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
 
 
 def test_dev_run_end_to_end(tmp_path):
@@ -62,14 +68,22 @@ def test_dev_run_end_to_end(tmp_path):
     assert rc == 0, err
     summary = json.loads(out)
     assert summary["official"] is False and summary["mode"] == "live" and summary["complete"] is True
-    assert summary["model"] == "scripted-test-model" and summary["temperature"] == 0
-    assert "success_rate" not in summary
-    (res,) = summary["items"]
-    assert res["final_valid"] is True and res["pass"] is True
+    assert summary["comparison_status"] == "no_previous_run"
+    report = _report(tmp_path)
+    assert report["official"] is False and report["mode"] == "live" and report["complete"] is True
+    assert report["model"] == "scripted-test-model" and report["temperature"] == 0
+    assert report["replay_of"] is None and report["snapshot_source_run_id"] == report["run_id"]
+    assert (report["n_total"], report["n_passed"], report["success_rate"]) == (1, 1, 1.0)
+    assert report["comparison"]["status"] == "no_previous_run"
+    (res,) = report["items"]
+    assert res["pass"] is True
     assert res["final_fields"] == GOOD_SCRIPT[-1]["fields"]
     assert fetch.calls == [("dev-sample-item", URL)]
 
     (run_dir,) = _runs(tmp_path)
+    md = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert "- 官方运行：否\n\n非官方运行，不能写入迭代记录。\n\n## 成功率" in md
+    assert "## 与上一次运行对比\n\n没有上一次官方运行。\n" in md
     assert run_dir.name.endswith("-0.1.0-" + run_dir.name[-8:])
     manifest = json.loads((run_dir / "manifest.json").read_text())
     assert manifest["snapshot_source_run_id"] == run_dir.name
@@ -78,7 +92,7 @@ def test_dev_run_end_to_end(tmp_path):
                         "content_hash", "byte_length", "truncated"}
     assert (run_dir / "snapshots" / rec["content_hash"]).read_bytes() == PAGE
     assert not (tmp_path / "runs" / "LATEST").exists()
-    assert not (run_dir / "report.json").exists()
+    assert not (run_dir / "dev-summary.json").exists()
 
 
 def test_prefetch_happens_before_model_loop(tmp_path):
@@ -102,7 +116,7 @@ def test_items_run_in_order_one_at_a_time(tmp_path):
     rc, out, *_ = _main(["--suite", str(suite)], tmp_path, replies=GOOD_SCRIPT * 2, prefetch_fn=fetch)
     assert rc == 0
     assert [i for i, _ in fetch.calls] == ["dev-b", "dev-a"]
-    assert [r["id"] for r in json.loads(out)["items"]] == ["dev-b", "dev-a"]
+    assert [r["id"] for r in _report(tmp_path)["items"]] == ["dev-b", "dev-a"]
 
 
 def test_failed_prefetch_recorded_and_returned_to_model(tmp_path):
@@ -111,7 +125,7 @@ def test_failed_prefetch_recorded_and_returned_to_model(tmp_path):
     replies = [GOOD_SCRIPT[0], {"type": "final", "fields": {"radius_km": "1", "diameter_km": "2"}}]
     rc, out, *_ = _main(["--suite", str(suite)], tmp_path, replies=replies, prefetch_fn=fetch)
     assert rc == 0
-    (res,) = json.loads(out)["items"]
+    (res,) = _report(tmp_path)["items"]
     assert res["tool_calls"][0] == {"step": 1, "name": "fetch_url", "ok": False, "error": "timeout"}
     assert (res["failure_type"], res["detail_code"]) == ("tool_error", "fetch_failed")
     (run_dir,) = _runs(tmp_path)
@@ -125,7 +139,8 @@ def test_no_page_text_in_outputs(tmp_path):
     rc, out, *_ = _main(["--suite", str(suite)], tmp_path)
     assert rc == 0
     (run_dir,) = _runs(tmp_path)
-    for blob in (out, (run_dir / "manifest.json").read_text(), (run_dir / "dev-summary.json").read_text()):
+    blobs = [out] + [(run_dir / f).read_text() for f in ("manifest.json", "report.json", "report.md")]
+    for blob in blobs:
         assert "Planet" not in blob and '"text"' not in blob
 
 
@@ -169,21 +184,12 @@ def test_eval_spec_doc_is_rejected(tmp_path):
     assert rc == 2
 
 
-def test_frozen_suite_not_run_in_m2(tmp_path):
-    d = tmp_path / "eval" / "frozen"
-    d.mkdir(parents=True)
-    p = d / "v1.0.0.yaml"
-    p.write_text(json.dumps({"id": "frozen-v1", "version": "1.0.0", "frozen": True,
-                             "items": [item(id=f"item-{i}") for i in range(12)]}))
-    rc, out, err, adapters = _main(["--suite", str(p)], tmp_path)
-    assert rc == 3 and "M4" in err and _runs(tmp_path) == []
-
-
 def test_item_filter(tmp_path):
     suite = write_suite(tmp_path, [item(id="dev-a"), item(id="dev-b")])
     fetch = FakePrefetch()
     rc, out, *_ = _main(["--suite", str(suite), "--item", "dev-b"], tmp_path, prefetch_fn=fetch)
     assert rc == 0 and [i for i, _ in fetch.calls] == ["dev-b"]
+    assert [r["id"] for r in _report(tmp_path)["items"]] == ["dev-b"]
     rc, out, err, _ = _main(["--suite", str(suite), "--item", "nope"], tmp_path)
     assert rc == 3 and "unknown item" in err
 
@@ -196,8 +202,8 @@ def test_adapter_failure_exits_3(tmp_path):
 
     rc, out, err, _ = _main(["--suite", str(suite)], tmp_path, replies=[boom])
     assert rc == 3 and "adapter call failed" in err
-    (run_dir,) = _runs(tmp_path)
-    assert json.loads((run_dir / "dev-summary.json").read_text())["complete"] is False
+    report = _report(tmp_path)
+    assert report["complete"] is False and report["official"] is False
     assert not (tmp_path / "runs" / "LATEST").exists()
 
 
