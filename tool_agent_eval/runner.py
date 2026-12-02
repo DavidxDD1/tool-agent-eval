@@ -292,6 +292,16 @@ def _grade_item(
     }
 
 
+def attempt_lines(item_id: str, attempts: Sequence[Mapping[str, Any]]) -> list[str]:
+    """One line per adapter attempt of the failed item: attempt, status
+    (``null`` when there was no HTTP status) and the already redacted error."""
+    return [
+        f"item {item_id} attempt {a['attempt']} status {json.dumps(a['status'])} "
+        f"error {json.dumps(a['error'], ensure_ascii=False)}"
+        for a in attempts
+    ]
+
+
 def run_item(
     item: Mapping[str, Any],
     adapter: ChatAdapter,
@@ -413,6 +423,7 @@ def main(
     fetch = prefetch_fn or prefetch
     snapshots = replay.snapshots() if replay is not None else None
     failure: str | None = None
+    failure_lines: list[str] = []
     try:
         for item in items:  # one at a time, never in parallel (§5.2)
             if snapshots is None:
@@ -424,6 +435,8 @@ def main(
             results.append(summary)
     except AdapterError as e:
         failure = str(e)
+        # The item has no report entry; its per-attempt record goes out with the error (§5.2).
+        failure_lines = attempt_lines(item["id"], e.attempts)
 
     complete = failure is None and len(results) == len(items)
     official = official_eligible and complete
@@ -458,6 +471,8 @@ def main(
 
     if failure is not None:
         print(f"runner error: {failure}", file=err)
+        for line in failure_lines:
+            print(f"runner error: {line}", file=err)
         return 3
 
     if official and complete:

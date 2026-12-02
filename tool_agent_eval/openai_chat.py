@@ -22,6 +22,9 @@ timeout and other 2xx error objects fail at once. Retries stay inside the
 item's ``item_timeout_s`` wall clock; when the next backoff would reach its
 end, the adapter raises :class:`~tool_agent_eval.agent.AdapterTimeout` and the
 item is a timeout, not a runner error. Retries exhausted is an adapter error.
+An :class:`~tool_agent_eval.agent.AdapterError` raised after the adapter made
+requests carries the step's per-attempt record (``attempts``: attempt, status,
+redacted-then-cut error), earlier retryable failures included.
 
 The loop's contract stays "message list in, one text out". Inside, this
 adapter maps between the loop's §5.2 messages and native function calling:
@@ -408,14 +411,17 @@ class OpenAIChatAdapter:
         (redacted, then cut like other error details), ``outcome`` (``retry``,
         ``timeout`` or ``exhausted``) and ``backoff_s``. Raises
         :class:`AdapterTimeout` when the budget leaves no room for another
-        attempt, :class:`AdapterError` for anything else that fails.
+        attempt, :class:`AdapterError` for anything else that fails. That
+        error's ``attempts`` lists every attempt of this call (``attempt``,
+        ``status``, ``error`` redacted, then cut), so a run that stops on it
+        still has the record of each retry.
         """
         try:
             return self._complete(messages, budget_s, on_retry)
         except AdapterTimeout:
             raise
         except AdapterError as e:
-            raise AdapterError(redact(str(e), self._api_key)) from None
+            raise AdapterError(redact(str(e), self._api_key), attempts=e.attempts) from None
         except Exception as e:  # anything else: report the type and redacted text only
             raise AdapterError(redact(f"chat completions request failed: {e!r}", self._api_key)) from None
 
@@ -432,6 +438,7 @@ class OpenAIChatAdapter:
             "User-Agent": USER_AGENT,
         }
         transport = self._transport or default_transport
+        attempts: list[dict[str, Any]] = []  # every attempt so far; carried by the AdapterError
         attempt = 0
         while True:
             attempt += 1
@@ -442,22 +449,27 @@ class OpenAIChatAdapter:
                 return self._attempt(transport, headers, payload, min(self.timeout_s, remaining))
             except _Transient as t:
                 failure = t
+            except _NotRetried as e:
+                message = str(e) if attempt == 1 else f"{e} (attempt {attempt}, not retryable)"
+                raise self._failed(attempts, attempt, e.status, str(e), message) from None
             except TimeoutError as e:  # after connecting: never retried
                 if self._clock() >= deadline:
                     raise AdapterTimeout(f"item wall clock ran out during attempt {attempt}") from None
-                raise AdapterError(f"chat completions request timed out (attempt {attempt}): {e!r}") from None
-            except AdapterError as e:
-                if attempt == 1:
-                    raise
-                raise AdapterError(f"{e} (attempt {attempt}, not retryable)") from None
+                message = f"chat completions request timed out (attempt {attempt}): {e!r}"
+                raise self._failed(attempts, attempt, None, message, message) from None
+            except Exception as e:  # any other transport failure: not retried
+                message = f"chat completions request failed: {e!r}"
+                raise self._failed(attempts, attempt, None, message, message) from None
 
             record = {"attempt": attempt, "status": failure.status, "error": failure.detail}
+            attempts.append(record)
             retries_done = attempt - 1
             if retries_done >= len(RETRY_BACKOFF_S):
                 on_retry({**record, "outcome": "exhausted", "backoff_s": None})
                 raise AdapterError(
                     f"chat completions request failed after {attempt} attempts "
-                    f"({retries_done} retries exhausted): {failure.detail}"
+                    f"({retries_done} retries exhausted): {failure.detail}",
+                    attempts=attempts,
                 )
             backoff = RETRY_BACKOFF_S[retries_done]
             if self._clock() + backoff >= deadline:
@@ -469,12 +481,27 @@ class OpenAIChatAdapter:
             on_retry({**record, "outcome": "retry", "backoff_s": backoff})
             self._sleep(backoff)
 
+    def _failed(
+        self, attempts: list[dict[str, Any]], attempt: int, status: int | None, error: str, message: str
+    ) -> AdapterError:
+        """Record the attempt that failed without a retry and return the error
+        to raise, carrying every attempt of this call. Redact first, then cut."""
+        attempts.append({"attempt": attempt, "status": status, "error": _clip(redact(error, self._api_key))})
+        return AdapterError(redact(message, self._api_key), attempts=attempts)
+
     def _attempt(self, transport: Transport, headers: Mapping[str, str], payload: bytes, timeout: float) -> str:
-        """One request. Raises :class:`_Transient` for a retryable failure."""
+        """One request. Raises :class:`_Transient` for a retryable failure and
+        :class:`_NotRetried` for a response that is not retried."""
         try:
             status, raw = transport(self.url, headers, payload, timeout)
         except TransientConnectionError as e:
             raise _Transient(None, _clip(redact(str(e), self._api_key))) from None
+        try:
+            return self._reply(status, raw)
+        except AdapterError as e:
+            raise _NotRetried(status, str(e)) from None
+
+    def _reply(self, status: int, raw: bytes) -> str:
         data = _json_or_none(raw)
         if not 200 <= status < 300:
             detail = f"HTTP {status}{_error_detail(data, raw, self._api_key)}"
@@ -504,6 +531,14 @@ class _Transient(Exception):
         super().__init__(detail)
         self.status = status
         self.detail = detail
+
+
+class _NotRetried(AdapterError):
+    """A response that §5.2 does not retry, with its HTTP ``status``."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
 
 
 def _is_overloaded(err: Mapping[str, Any]) -> bool:

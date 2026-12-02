@@ -184,6 +184,9 @@ def test_retries_exhausted_is_adapter_error_after_three_retries():
     assert [r["outcome"] for r in call.records] == ["retry", "retry", "retry", "exhausted"]
     assert [r["attempt"] for r in call.records] == [1, 2, 3, 4]
     assert [r["backoff_s"] for r in call.records] == [2, 5, 15, None]
+    assert e.value.attempts == tuple(
+        {"attempt": n, "status": 503, "error": "HTTP 503: unavailable"} for n in (1, 2, 3, 4)
+    )
 
 
 def test_retry_after_header_is_ignored(monkeypatch):
@@ -284,6 +287,36 @@ def test_non_retryable_after_a_retry_stops_at_once():
         call(a)
     assert len(t.calls) == 2 and clock.sleeps == [2]
     assert "HTTP 401" in str(e.value) and "attempt 2" in str(e.value)
+    # The earlier retryable 502 travels with the error, not only the final 401.
+    assert e.value.attempts == (
+        {"attempt": 1, "status": 502, "error": "HTTP 502"},
+        {"attempt": 2, "status": 401, "error": "chat completions request failed: HTTP 401: bad key"},
+    )
+
+
+@pytest.mark.parametrize(
+    "last, status",
+    [
+        (TimeoutError("timed out after connecting"), None),
+        (urllib.error.URLError(OSError("Name or service not known")), None),
+        ((200, {"choices": []}), 200),
+    ],
+)
+def test_any_non_retryable_after_a_retry_carries_every_attempt(last, status):
+    t = Transport([(503, b""), last, text_resp("never")])
+    a = OpenAIChatAdapter(MODEL, KEY, transport=t, timeout_s=30, clock=Clock(), sleep=Clock().sleep)
+    with pytest.raises(AdapterError) as e:
+        call(a)
+    assert [(r["attempt"], r["status"]) for r in e.value.attempts] == [(1, 503), (2, status)]
+    assert e.value.attempts[0]["error"] == "HTTP 503" and e.value.attempts[1]["error"]
+
+
+def test_first_attempt_failure_carries_its_one_attempt():
+    t = Transport([(401, {"error": {"message": "bad key"}})])
+    a, _ = make_adapter(t)
+    with pytest.raises(AdapterError) as e:
+        call(a)
+    assert e.value.attempts == ({"attempt": 1, "status": 401, "error": "chat completions request failed: HTTP 401: bad key"},)
 
 
 # --------------------------------------------------------------------------
@@ -353,9 +386,23 @@ def test_key_never_in_retry_records_or_exhaustion_error():
     a, _ = make_adapter(t)
     with pytest.raises(AdapterError) as e:
         call(a)
-    text = "".join(traceback.format_exception(e.value)) + json.dumps(call.records)
+    text = "".join(traceback.format_exception(e.value)) + json.dumps(call.records) + json.dumps(e.value.attempts)
     assert KEY not in text and KEY[:12] not in text and "[REDACTED]" in text
     assert KEY not in repr(a)
+    assert len(e.value.attempts) == 4 and all("[REDACTED]" in r["error"] for r in e.value.attempts)
+
+
+@pytest.mark.parametrize("pad", [280, 290, 295, 299])
+def test_attempt_records_redact_before_cut(pad):
+    """A key straddling the cut leaves no prefix in any attempt record."""
+    straddle = {"error": {"message": "x" * pad + KEY}}
+    t = Transport([(502, straddle), (401, straddle)])
+    a, _ = make_adapter(t)
+    with pytest.raises(AdapterError) as e:
+        call(a)
+    text = str(e.value) + json.dumps(e.value.attempts)
+    assert [r["status"] for r in e.value.attempts] == [502, 401]
+    assert KEY not in text and KEY[:8] not in text and KEY[:4] not in text
 
 
 # --------------------------------------------------------------------------
@@ -482,16 +529,57 @@ def test_runner_wall_clock_stop_is_item_no_answer_and_run_continues(tmp_path):
     assert second["pass"] is True and report["complete"] is True
 
 
+def _attempt_lines(err):
+    return [line for line in err.splitlines() if line.startswith("runner error: item ")]
+
+
 def test_runner_retries_exhausted_mid_official_run_exits_3(tmp_path):
     replies = native(GOOD_SCRIPT)
-    t = Transport([*replies, *[(503, {"error": {"message": f"down {KEY}"}})] * 4])
+    down = [(s, {"error": {"message": f"down {KEY} " + "x" * 290 + KEY}}) for s in (503, 502, 429, 500)]
+    t = Transport([*replies, *down])
     suite = write_frozen_suite(tmp_path, frozen_items())
     rc, report, out, err = _run(tmp_path, suite, t)
     assert rc == 3 and "runner error" in err and "after 4 attempts" in err
     assert report["complete"] is False and report["official"] is False
     assert [i["id"] for i in report["items"]] == ["item-00"]  # the finished item is still reported
     assert not (tmp_path / "runs" / "LATEST").exists()
-    assert KEY not in out + err + _all_run_text(tmp_path)
+    # The aborted item has no report entry; every attempt of its failing step is in the error output.
+    lines = _attempt_lines(err)
+    assert [ln.split(" error ")[0] for ln in lines] == [
+        "runner error: item item-01 attempt 1 status 503",
+        "runner error: item item-01 attempt 2 status 502",
+        "runner error: item item-01 attempt 3 status 429",
+        "runner error: item item-01 attempt 4 status 500",
+    ]
+    assert all('error "HTTP ' in ln and "[REDACTED]" in ln for ln in lines)
+    text = out + err + _all_run_text(tmp_path)
+    assert KEY not in text and KEY[:12] not in text and KEY[:8] not in text
+
+
+def test_runner_retryable_then_non_retryable_mid_run_exits_3_with_every_attempt(tmp_path):
+    replies = native(GOOD_SCRIPT)
+    t = Transport([
+        *replies,
+        (502, {"error": {"message": f"bad gateway Bearer {KEY}"}}),
+        (401, {"error": {"message": f"Incorrect API key provided: {KEY}"}}),
+        text_resp("never"),
+    ])
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    clock = Clock()
+    rc, report, out, err = _run(tmp_path, suite, t, clock)
+    assert rc == 3 and "HTTP 401" in err and clock.sleeps == [2]
+    assert len(t.calls) == len(replies) + 2
+    assert [i["id"] for i in report["items"]] == ["item-00"]
+    assert report["complete"] is False and report["official"] is False
+    assert not (tmp_path / "runs" / "LATEST").exists()
+    # The earlier 502 is recorded too, not only the final 401.
+    assert _attempt_lines(err) == [
+        'runner error: item item-01 attempt 1 status 502 error "HTTP 502: bad gateway Bearer [REDACTED]"',
+        'runner error: item item-01 attempt 2 status 401 '
+        'error "chat completions request failed: HTTP 401: Incorrect API key provided: [REDACTED]"',
+    ]
+    text = out + err + _all_run_text(tmp_path)
+    assert KEY not in text and KEY[:12] not in text and KEY[:8] not in text
 
 
 def test_runner_non_retryable_mid_run_exits_3_without_retry(tmp_path):
@@ -501,6 +589,9 @@ def test_runner_non_retryable_mid_run_exits_3_without_retry(tmp_path):
     clock = Clock()
     rc, report, _, err = _run(tmp_path, suite, t, clock)
     assert rc == 3 and "HTTP 404" in err and clock.sleeps == []
+    assert _attempt_lines(err) == [
+        'runner error: item item-01 attempt 1 status 404 error "chat completions request failed: HTTP 404: model not found"'
+    ]
     assert len(t.calls) == len(replies) + 1
     assert report["complete"] is False and report["official"] is False
     assert not (tmp_path / "runs" / "LATEST").exists()

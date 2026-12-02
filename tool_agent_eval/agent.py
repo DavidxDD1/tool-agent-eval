@@ -121,7 +121,19 @@ class ConfigError(Exception):
 
 
 class AdapterError(Exception):
-    """The adapter failed to produce a reply (runner exit code 3)."""
+    """The adapter failed to produce a reply (runner exit code 3).
+
+    ``attempts`` is the step's per-attempt record when the adapter made
+    requests before failing (retries exhausted, or a failure it does not
+    retry): one ``{"attempt", "status", "error"}`` per attempt, every attempt
+    of the step included, ``error`` already redacted and then cut. The run
+    stops without a report entry for that item, so the runner prints these
+    records with its error (REQUIREMENTS §5.2).
+    """
+
+    def __init__(self, message: str = "", *, attempts: Sequence[Mapping[str, Any]] = ()):
+        super().__init__(message)
+        self.attempts: tuple[dict[str, Any], ...] = tuple(dict(a) for a in attempts)
 
 
 class AdapterTimeout(Exception):
@@ -258,7 +270,9 @@ def _complete_within(
     if isinstance(box.get("error"), AdapterTimeout):
         return _NO_REPLY  # retries stopped by the item's wall clock: a timeout, not exit 3
     if "error" in box:
-        raise AdapterError(f"adapter call failed: {box['error']!r}") from box["error"]
+        e = box["error"]
+        attempts = e.attempts if isinstance(e, AdapterError) else ()
+        raise AdapterError(f"adapter call failed: {e!r}", attempts=attempts) from e
     return box["text"]
 
 
