@@ -18,8 +18,9 @@ A run is official only when the suite path is ``eval/frozen/v<version>.yaml``,
 the suite has ``frozen: true``, no ``--item`` was given and every item ran.
 Only an official, complete run updates ``runs/LATEST``, after both reports are
 written. An official run without ``--baseline`` / ``--replay`` compares itself
-with the report ``runs/LATEST`` points to, if that report is readable and
-complete; otherwise the comparison is ``no_previous_run``. Other non-official
+with the report ``runs/LATEST`` points to, if that report is readable,
+complete and of the same suite bytes (same ``suite_version`` and
+``suite_sha256``); otherwise the comparison is ``no_previous_run``. Other non-official
 runs without ``--baseline`` / ``--replay`` (dev set, ``--item``) are not
 compared with ``runs/LATEST``.
 
@@ -152,14 +153,24 @@ def load_baseline(path: str | Path) -> dict[str, Any]:
     return data
 
 
-def latest_baseline(runs_dir: Path) -> dict[str, Any] | None:
-    """The complete report ``runs/LATEST`` points to, or ``None``."""
+def latest_baseline(runs_dir: Path, suite_version: str, suite_sha256: str) -> dict[str, Any] | None:
+    """The complete report ``runs/LATEST`` points to, if it is of the same
+    suite bytes (same ``suite_version`` and ``suite_sha256``); else ``None``.
+
+    §7.1: an official run without arguments compares itself automatically only
+    with a complete report of the same suite bytes; anything else is
+    ``no_previous_run``. Explicit ``--baseline`` / ``--replay`` are unaffected.
+    """
     try:
         run_id = (runs_dir / LATEST).read_text(encoding="utf-8").strip()
         data = _read_json(_run_dir(runs_dir, run_id, "runs/LATEST") / "report.json")
     except (OSError, ValueError, RunnerError):
         return None
-    return data if _usable_report(data) else None
+    if not _usable_report(data):
+        return None
+    if data["suite_version"] != suite_version or data["suite_sha256"] != suite_sha256:
+        return None
+    return data
 
 
 @dataclass
@@ -361,7 +372,7 @@ def main(
         elif replay is not None:
             baseline = replay.report
         elif official_eligible:
-            baseline = latest_baseline(runs_dir)
+            baseline = latest_baseline(runs_dir, suite.version, suite.sha256)
         else:
             baseline = None
     except RunnerError as e:

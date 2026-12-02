@@ -258,19 +258,46 @@ def test_latest_pointing_nowhere_is_no_previous_run(tmp_path):
     assert rc == 0 and summary["comparison_status"] == "no_previous_run"
 
 
-def test_new_suite_version_against_latest_is_version_mismatch(tmp_path):
+def _assert_no_previous_run(report, md):
+    c = report["comparison"]
+    assert c["status"] == "no_previous_run" and c["invalid_reason"] is None
+    assert c["baseline_run_id"] is None and c["baseline_suite_version"] is None
+    assert c["baseline_suite_sha256"] is None and c["suite_version_match"] is None
+    assert c["agent_delta_valid"] is False
+    assert c["success_rate_before"] is None and c["success_rate_delta"] is None
+    assert c["newly_passed"] == [] and c["newly_failed"] == []
+    assert c["taxonomy_delta"] == {k: None for k in FAILURE_TYPES} and len(c["taxonomy_delta"]) == 7
+    assert _comparison_section(md) == "没有上一次官方运行。"
+    assert "suite_version_mismatch" not in json.dumps(report) and "suite_hash_mismatch" not in json.dumps(report)
+
+
+def test_new_suite_version_does_not_compare_with_latest(tmp_path):
+    # §7.1: automatic comparison only when runs/LATEST is of the same suite bytes.
     first = _official(tmp_path, write_frozen_suite(tmp_path, frozen_items()))
     suite2 = write_frozen_suite(tmp_path, frozen_items(), version="1.0.1")
     rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite2)])
     assert rc == 0, err
+    assert summary["comparison_status"] == "no_previous_run"
     report, md = _report(tmp_path, summary["run_id"])
-    c = report["comparison"]
-    assert (c["status"], c["invalid_reason"], c["baseline_run_id"]) == (
-        "suite_version_mismatch", "suite_version_mismatch", first)
-    assert c["suite_version_match"] is False and c["agent_delta_valid"] is False
-    assert c["success_rate_delta"] is None and c["newly_passed"] == [] and c["newly_failed"] == []
-    assert c["taxonomy_delta"] == {k: None for k in FAILURE_TYPES}
-    assert _comparison_section(md) == "套件版本不同，不计算成功率差值。"
+    assert report["suite_version"] == "1.0.1"
+    _assert_no_previous_run(report, md)
+    assert _latest(tmp_path) == summary["run_id"] + "\n" != first + "\n"
+
+
+def test_same_version_changed_suite_bytes_does_not_compare_with_latest(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    first = _official(tmp_path, suite)
+    assert _latest(tmp_path) == first + "\n"
+    first_report, _ = _report(tmp_path, first)
+    write_frozen_suite(tmp_path, frozen_items(notes="edited fixture"))  # same version, other bytes
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite)])
+    assert rc == 0, err
+    assert summary["comparison_status"] == "no_previous_run"
+    report, md = _report(tmp_path, summary["run_id"])
+    assert report["suite_version"] == first_report["suite_version"]
+    assert report["suite_sha256"] != first_report["suite_sha256"]
+    _assert_no_previous_run(report, md)
+    assert _latest(tmp_path) == summary["run_id"] + "\n"
 
 
 # --------------------------------------------------------------------------
