@@ -13,6 +13,7 @@ import http.client
 import io
 import json
 import socket
+import ssl
 import traceback
 import urllib.error
 from datetime import datetime, timedelta, timezone
@@ -1026,3 +1027,411 @@ def test_urllib_read_timeout_through_the_adapter_is_not_retried(monkeypatch, no_
     with pytest.raises(AdapterReadTimeout):
         call(a)
     assert clock.sleeps == [] and outcomes(call.records) == ["read_timeout"]
+
+
+# --------------------------------------------------------------------------
+# urllib_transport: connection-class failures split by whether the request has
+# finished being sent (§5.2). TCP, proxy tunnel, TLS handshake and the
+# response are scripted; exceptions are the stdlib types urllib would raise.
+# --------------------------------------------------------------------------
+
+HTTP_URL = "http://chat.example.invalid/v1/chat/completions"
+PROXY = "http://proxy.example.invalid:3128"
+TLS_EOF = ssl.SSLEOFError(8, "[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1029)")
+TLS_CLOSED = ssl.SSLZeroReturnError(6, "TLS/SSL connection has been closed (EOF) (_ssl.c:1029)")
+BROKEN_PIPE = BrokenPipeError(32, "Broken pipe")
+CERT_FAILED = ssl.SSLCertVerificationError(
+    1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get local issuer certificate (_ssl.c:1029)"
+)
+PROTOCOL_ALERT = ssl.SSLError(1, "[SSL: TLSV1_ALERT_PROTOCOL_VERSION] tlsv1 alert protocol version (_ssl.c:1029)")
+HANDSHAKE_ALERT = ssl.SSLError(1, "[SSL: SSLV3_ALERT_HANDSHAKE_FAILURE] sslv3 alert handshake failure (_ssl.c:1029)")
+TUNNEL_OK = [b"HTTP/1.1 200 Connection established\r\n", b"\r\n"]
+
+
+def reset():
+    return ConnectionResetError(104, "Connection reset by peer")
+
+
+def aborted():
+    return ConnectionAbortedError(103, "Software caused connection abort")
+
+
+def head(status, length, reason=b"OK"):
+    return [b"HTTP/1.1 %d %s\r\n" % (status, reason), b"Content-Type: application/json\r\n",
+            b"Content-Length: %d\r\n" % length, b"\r\n"]
+
+
+def ok_body(text="ok"):
+    return json.dumps(text_resp(text)[1]).encode()
+
+
+class _ScriptFile:
+    """The read side of a :class:`_ScriptSock`; files of one socket share its script."""
+
+    def __init__(self, sock):
+        self.sock = sock
+
+    def readline(self, *a):
+        line = self.sock.lines.pop(0) if self.sock.lines else b""
+        if isinstance(line, BaseException):
+            raise line
+        return line
+
+    def read(self, amt=None):
+        body = self.sock.body
+        if isinstance(body, BaseException):
+            raise body
+        self.sock.body = b""
+        return body if amt is None else body[:amt]
+
+    def flush(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class _ScriptSock:
+    """A connected socket: ``send`` effects per ``sendall`` (None = written; the
+    headers and the body are separate writes), then ``lines`` for ``readline``
+    (status line and headers; an exception entry raises; past the end the peer
+    has closed) and ``body`` for ``read`` (bytes or an exception)."""
+
+    def __init__(self, lines=(), body=b"", send=()):
+        self.lines = list(lines)
+        self.body = body
+        self.send = list(send)
+        self.writes: list[bytes] = []
+
+    def setsockopt(self, *a):
+        pass
+
+    def sendall(self, data):
+        effect = self.send.pop(0) if self.send else None
+        if effect is not None:
+            raise effect
+        self.writes.append(bytes(data))
+
+    @property
+    def sent(self):
+        return b"".join(self.writes)
+
+    def makefile(self, *a, **k):
+        return _ScriptFile(self)
+
+    def close(self):
+        pass
+
+
+def ok_sock(text="ok", status=200, **kw):
+    body = ok_body(text) if status == 200 else json.dumps({"error": {"message": "busy"}}).encode()
+    return _ScriptSock(head(status, len(body), b"OK" if status == 200 else b"Busy"), body, **kw)
+
+
+class _Net:
+    """``socket.create_connection`` hands out ``conns`` in order (an exception
+    is raised: TCP connect failed); each TLS handshake pops ``tls`` (None or
+    missing = handshake done, the socket is used as is; an exception is raised)."""
+
+    def __init__(self, monkeypatch, conns, tls=()):
+        self.conns, self.tls = list(conns), list(tls)
+        self.addresses: list = []
+        self.handshakes: list = []
+        monkeypatch.setattr(socket, "create_connection", self.create_connection)
+        net = self
+
+        def wrap_socket(ctx, sock, *a, server_hostname=None, **k):
+            net.handshakes.append(server_hostname)
+            effect = net.tls.pop(0) if net.tls else None
+            if effect is not None:
+                raise effect
+            return sock
+
+        monkeypatch.setattr(ssl.SSLContext, "wrap_socket", wrap_socket)
+
+    def create_connection(self, address, *a, **k):
+        self.addresses.append(address)
+        conn = self.conns.pop(0)
+        if isinstance(conn, BaseException):
+            raise conn
+        return conn
+
+
+@pytest.fixture
+def via_proxy(monkeypatch):
+    """HTTPS through an HTTP proxy: urllib opens a CONNECT tunnel."""
+    for k in ("http_proxy", "https_proxy", "all_proxy", "no_proxy",
+              "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("https_proxy", PROXY)
+
+
+def post(url=HTTP_URL):
+    return urllib_transport(url, {"Content-Type": "application/json"}, b'{"temperature": 0}', 5)
+
+
+def transport_error(url=HTTP_URL):
+    with pytest.raises(Exception) as e:
+        post(url)
+    return e.value
+
+
+def live_adapter(base_url=HTTP_URL):
+    clock = Clock()
+    return OpenAIChatAdapter(MODEL, KEY, base_url, clock=clock, sleep=clock.sleep, now=clock.now), clock
+
+
+# Class 3: closed or interrupted before the request was fully sent ----------
+
+PRE_SEND_CLOSES = {
+    "tls_eof_in_handshake": (URL, lambda: _ScriptSock(), [TLS_EOF]),
+    "tls_close_in_handshake": (URL, lambda: _ScriptSock(), [TLS_CLOSED]),
+    "broken_pipe_sending_headers": (HTTP_URL, lambda: _ScriptSock(send=[BROKEN_PIPE]), []),
+    "broken_pipe_sending_body": (HTTP_URL, lambda: _ScriptSock(send=[None, BROKEN_PIPE]), []),
+    "tls_eof_sending_headers": (URL, lambda: _ScriptSock(send=[TLS_EOF]), [None]),
+    "tls_close_sending_body": (URL, lambda: _ScriptSock(send=[None, TLS_CLOSED]), [None]),
+}
+
+
+@pytest.mark.parametrize("case", PRE_SEND_CLOSES)
+def test_urllib_close_before_the_request_is_sent_is_transient(monkeypatch, no_proxy, case):
+    url, sock, tls = PRE_SEND_CLOSES[case]
+    _Net(monkeypatch, [sock()], tls)
+    e = transport_error(url)
+    assert isinstance(e, TransientConnectionError) and e.kind == "pre_send_close"
+
+
+@pytest.mark.parametrize("case", PRE_SEND_CLOSES)
+def test_close_before_the_request_is_sent_is_retried_with_the_shared_backoff(monkeypatch, no_proxy, case):
+    url, sock, tls = PRE_SEND_CLOSES[case]
+    _Net(monkeypatch, [sock(), ok_sock()], tls)
+    a, clock = live_adapter(url)
+    text, records = call(a)
+    assert text == "ok" and clock.sleeps == [backoff_s(1)] == [2]
+    assert outcomes(records) == ["retry", "ok"]
+    assert records[0]["status"] is None and records[0]["error"].startswith("pre_send_close")
+
+
+@pytest.mark.parametrize(
+    "exc", [TLS_EOF, TLS_CLOSED, BROKEN_PIPE], ids=["tls_eof", "tls_close", "broken_pipe"]
+)
+@pytest.mark.parametrize("stage", ["waiting", "body"])
+def test_urllib_same_closes_after_the_request_is_sent_are_not_transient(monkeypatch, no_proxy, exc, stage):
+    if stage == "waiting":
+        sock = _ScriptSock([exc])
+    else:
+        sock = _ScriptSock(head(200, 40), exc)
+    _Net(monkeypatch, [sock])
+    e = transport_error()
+    assert e is exc and not isinstance(e, TransientConnectionError)
+    assert sock.sent.endswith(b'{"temperature": 0}')  # the request was fully sent
+
+
+@pytest.mark.parametrize("exc", [TLS_EOF, TLS_CLOSED, BROKEN_PIPE], ids=["tls_eof", "tls_close", "broken_pipe"])
+def test_same_closes_after_the_request_is_sent_are_not_retried(monkeypatch, no_proxy, exc):
+    _Net(monkeypatch, [_ScriptSock([exc]), ok_sock("never")])
+    a, clock = live_adapter()
+    with pytest.raises(AdapterError) as e:
+        call(a)
+    assert not isinstance(e.value, (OverloadCapExceeded, AdapterReadTimeout))
+    assert clock.sleeps == [] and outcomes(call.records) == ["error"]
+
+
+# Class 3 via the proxy tunnel, and a refused tunnel -------------------------
+
+
+def test_urllib_proxy_closing_the_tunnel_without_a_response_is_transient(monkeypatch, via_proxy):
+    sock = _ScriptSock([])  # the proxy reads CONNECT, then closes without a reply
+    net = _Net(monkeypatch, [sock])
+    e = transport_error(URL)
+    assert isinstance(e, TransientConnectionError) and e.kind == "pre_send_close"
+    assert "RemoteDisconnected" in str(e)
+    assert net.addresses == [("proxy.example.invalid", 3128)] and net.handshakes == []
+    assert sock.sent.startswith(b"CONNECT api.openai.com:443 HTTP/1.1\r\n")
+    assert b"POST" not in sock.sent  # the origin request was never sent
+
+
+def test_urllib_timeout_in_the_proxy_tunnel_is_a_connect_timeout(monkeypatch, via_proxy):
+    _Net(monkeypatch, [_ScriptSock([TimeoutError("timed out")])])
+    e = transport_error(URL)
+    assert isinstance(e, TransientConnectionError) and e.kind == "connect_timeout"
+
+
+def test_urllib_timeout_in_the_tls_handshake_is_a_connect_timeout(monkeypatch, no_proxy):
+    _Net(monkeypatch, [_ScriptSock()], [TimeoutError("_ssl.c:1000: The handshake operation timed out")])
+    e = transport_error(URL)
+    assert isinstance(e, TransientConnectionError) and e.kind == "connect_timeout"
+
+
+def test_tunnel_close_is_retried_and_then_the_request_goes_through_the_tunnel(monkeypatch, via_proxy):
+    body = ok_body()
+    tunneled = _ScriptSock([*TUNNEL_OK, *head(200, len(body))], body)
+    net = _Net(monkeypatch, [_ScriptSock([]), tunneled])
+    a, clock = live_adapter(URL)
+    text, records = call(a)
+    assert text == "ok" and clock.sleeps == [2] and outcomes(records) == ["retry", "ok"]
+    assert records[0]["error"].startswith("pre_send_close")
+    assert net.handshakes == ["api.openai.com"]
+    assert tunneled.sent.startswith(b"CONNECT api.openai.com:443") and b"POST /v1/chat/completions" in tunneled.sent
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        [b"HTTP/1.1 407 Proxy Authentication Required\r\n", b'Proxy-Authenticate: Basic realm="p"\r\n', b"\r\n"],
+        [b"HTTP/1.1 502 Bad Gateway\r\n", b"Content-Length: 0\r\n", b"\r\n"],
+        [b"HTTP/1.1 503 Service Unavailable\r\n", b"\r\n"],
+    ],
+    ids=["407", "502", "503"],
+)
+def test_urllib_proxy_refusing_the_tunnel_is_not_transient(monkeypatch, via_proxy, reply):
+    _Net(monkeypatch, [_ScriptSock(reply)])
+    e = transport_error(URL)
+    assert type(e) is urllib.error.URLError and not isinstance(e, TransientConnectionError)
+    # urllib's own wording, not a class-3 close, and not an HTTP 502/503 to retry.
+    assert type(e.reason) is OSError and str(e.reason).startswith("Tunnel connection failed: ")
+    assert reply[0].split(b" ", 1)[1].split(b"\r")[0].decode() in str(e.reason)
+
+
+def test_proxy_refusing_the_tunnel_is_not_retried(monkeypatch, via_proxy):
+    _Net(monkeypatch, [_ScriptSock([b"HTTP/1.1 502 Bad Gateway\r\n", b"\r\n"]), ok_sock("never")])
+    a, clock = live_adapter(URL)
+    with pytest.raises(AdapterError) as e:
+        call(a)
+    assert "Tunnel connection failed: 502" in str(e.value)
+    assert clock.sleeps == [] and outcomes(call.records) == ["error"]
+
+
+# Class 2: reset or abort at any stage, response body included --------------
+
+STAGES = ["connect", "tls_handshake", "sending", "waiting", "body", "error_body"]
+
+
+def _fail_at(stage, exc):
+    """(url, conns, tls) failing with ``exc`` at ``stage``."""
+    if stage == "connect":
+        return HTTP_URL, [exc], []
+    if stage == "tls_handshake":
+        return URL, [_ScriptSock()], [exc]
+    if stage == "sending":
+        return HTTP_URL, [_ScriptSock(send=[None, exc])], []
+    if stage == "waiting":
+        return HTTP_URL, [_ScriptSock([exc])], []
+    if stage == "body":
+        return HTTP_URL, [_ScriptSock(head(200, 120), exc)], []
+    return HTTP_URL, [_ScriptSock(head(503, 120, b"Service Unavailable"), exc)], []
+
+
+@pytest.mark.parametrize("make", [reset, aborted], ids=["reset", "aborted"])
+@pytest.mark.parametrize("stage", STAGES)
+def test_urllib_reset_or_abort_at_any_stage_is_transient(monkeypatch, no_proxy, stage, make):
+    url, conns, tls = _fail_at(stage, make())
+    _Net(monkeypatch, conns, tls)
+    e = transport_error(url)
+    assert isinstance(e, TransientConnectionError) and e.kind == "connection_reset"
+    assert type(make()).__name__ in str(e)
+
+
+@pytest.mark.parametrize("make", [reset, aborted], ids=["reset", "aborted"])
+@pytest.mark.parametrize("stage", ["connect", "waiting", "body"])
+def test_reset_or_abort_is_retried_with_the_shared_backoff(monkeypatch, no_proxy, stage, make):
+    url, conns, tls = _fail_at(stage, make())
+    _Net(monkeypatch, [*conns, ok_sock()], tls)
+    a, clock = live_adapter(url)
+    text, records = call(a)
+    assert text == "ok" and clock.sleeps == [2] and outcomes(records) == ["retry", "ok"]
+    assert records[0]["error"].startswith("connection_reset")
+
+
+def test_urllib_truncated_body_is_incomplete_read_not_transient(monkeypatch, no_proxy):
+    body = ok_body()
+    _Net(monkeypatch, [_ScriptSock(head(200, len(body)), body[:10])])  # peer closes, no reset
+    e = transport_error()
+    assert isinstance(e, http.client.IncompleteRead) and not isinstance(e, TransientConnectionError)
+
+
+def test_truncated_body_is_not_retried(monkeypatch, no_proxy):
+    body = ok_body()
+    _Net(monkeypatch, [_ScriptSock(head(200, len(body)), body[:10]), ok_sock("never")])
+    a, clock = live_adapter()
+    with pytest.raises(AdapterError) as e:
+        call(a)
+    assert "IncompleteRead" in str(e.value) and not isinstance(e.value, AdapterReadTimeout)
+    assert clock.sleeps == [] and outcomes(call.records) == ["error"]
+
+
+# A close after the request was sent, before any response byte --------------
+
+
+@pytest.mark.parametrize("url", [HTTP_URL, URL], ids=["http", "https_tls_truncation"])
+def test_urllib_close_after_the_request_is_sent_is_not_transient(monkeypatch, no_proxy, url):
+    # Over HTTPS a truncated TLS stream is read as an empty response.
+    sock = _ScriptSock([b""])
+    _Net(monkeypatch, [sock])
+    e = transport_error(url)
+    assert type(e) is http.client.RemoteDisconnected and not isinstance(e, TransientConnectionError)
+    assert sock.sent.endswith(b'{"temperature": 0}')  # request line, headers and body were all sent
+
+
+def test_close_after_the_request_is_sent_is_not_retried(monkeypatch, no_proxy):
+    _Net(monkeypatch, [_ScriptSock([b""]), ok_sock("never")])
+    a, clock = live_adapter()
+    with pytest.raises(AdapterError) as e:
+        call(a)
+    assert "RemoteDisconnected" in str(e.value)
+    assert clock.sleeps == [] and outcomes(call.records) == ["error"]
+
+
+# Deterministic TLS errors -------------------------------------------------
+
+
+@pytest.mark.parametrize("exc", [CERT_FAILED, PROTOCOL_ALERT, HANDSHAKE_ALERT], ids=["cert", "protocol", "alert"])
+def test_urllib_deterministic_tls_errors_are_not_transient(monkeypatch, no_proxy, exc):
+    _Net(monkeypatch, [_ScriptSock()], [exc])
+    e = transport_error(URL)
+    assert type(e) is urllib.error.URLError and e.reason is exc
+
+
+@pytest.mark.parametrize("exc", [CERT_FAILED, PROTOCOL_ALERT], ids=["cert", "protocol"])
+def test_deterministic_tls_errors_are_not_retried(monkeypatch, no_proxy, exc):
+    _Net(monkeypatch, [_ScriptSock(), ok_sock("never")], [exc])
+    a, clock = live_adapter(URL)
+    with pytest.raises(AdapterError):
+        call(a)
+    assert clock.sleeps == [] and outcomes(call.records) == ["error"]
+
+
+def test_urllib_dns_failure_is_not_transient(monkeypatch, no_proxy):
+    _Net(monkeypatch, [socket.gaierror(-2, "Name or service not known")])
+    e = transport_error()
+    assert type(e) is urllib.error.URLError and isinstance(e.reason, socket.gaierror)
+
+
+# One sequence and one counter for HTTP- and connection-class failures -----
+
+
+def test_http_and_connection_failures_share_one_backoff_sequence_and_identical_bytes(monkeypatch, no_proxy):
+    socks = [
+        ok_sock(status=503),                                # HTTP 503
+        _ScriptSock(send=[None, BROKEN_PIPE]),              # class 3 while sending the body
+        aborted(),                                          # class 2 at connect
+        _ScriptSock(head(200, 120), reset()),               # class 2 while reading the body
+        ok_sock(status=502),                                # HTTP 502
+        ok_sock(),
+    ]
+    _Net(monkeypatch, socks)
+    a, clock = live_adapter()
+    text, records = call(a)
+    assert text == "ok"
+    assert clock.sleeps == [2, 5, 15, 30, 60]  # not restarted when the failure kind changes
+    assert [(r["status"], r["outcome"]) for r in records] == [
+        (503, "retry"), (None, "retry"), (None, "retry"), (None, "retry"), (502, "retry"), (200, "ok")
+    ]
+    assert [r["error"].split(":")[0] for r in records[1:4]] == ["pre_send_close", "connection_reset", "connection_reset"]
+    assert records[-1]["step_wait_s"] == sum(clock.sleeps)
+    full = [s.sent for s in (socks[0], socks[3], socks[4], socks[5])]
+    assert len(set(full)) == 1 and socks[1].writes == [full[0][: len(socks[1].writes[0])]]
+    payload = full[0].split(b"\r\n\r\n", 1)[1]
+    assert json.loads(payload)["temperature"] == 0
+    assert KEY.encode() in full[0]  # sent as the bearer token...
+    assert all(KEY not in json.dumps(r) for r in records)  # ...and never in a record
