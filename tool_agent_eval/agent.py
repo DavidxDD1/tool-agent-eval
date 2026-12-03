@@ -8,17 +8,22 @@ through an executor (:class:`tool_agent_eval.tools.ItemTools`) that the runner
 builds; ``fetch_url`` there only reads the runner's prefetch record.
 
 One step is one model round trip. The loop stops at a structurally valid
-``final``, after ``max_steps`` steps, or when the ``item_timeout_s`` wall
-clock runs out (prefetch is not part of it). An adapter's transient retries
-happen inside one call, within the time left on that clock: they are not
-steps, add nothing to the conversation, and are recorded as ``adapter_retry``
-events.
+``final``, after ``max_steps`` steps, or when the counted ``item_timeout_s``
+clock runs out. That clock is the item's wall clock minus prefetch (done
+before the loop) and minus overload wait (REQUIREMENTS §4, §5.2): the time of
+each failed, retryable adapter attempt and the backoff after it. Successful
+adapter calls count. An adapter's transient retries happen inside one call:
+they are not steps, add nothing to the conversation, and are recorded as
+``adapter_retry`` events.
+
+An adapter call that is in flight is never cut off at the counted deadline
+(§5.2): the loop waits for it to return, then decides. A reply that arrives
+after the counted deadline is discarded and the item is a timeout.
 """
 
 from __future__ import annotations
 
 import json
-import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -124,41 +129,73 @@ class AdapterError(Exception):
     """The adapter failed to produce a reply (runner exit code 3).
 
     ``attempts`` is the step's per-attempt record when the adapter made
-    requests before failing (retries exhausted, or a failure it does not
-    retry): one ``{"attempt", "status", "error"}`` per attempt, every attempt
-    of the step included, ``error`` already redacted and then cut. The run
-    stops without a report entry for that item, so the runner prints these
-    records with its error (REQUIREMENTS §5.2).
+    requests before failing (an overload-wait cap exceeded, or a failure it
+    does not retry): one record per attempt, every attempt of the step
+    included, ``error`` already redacted and then cut (see
+    :meth:`RetryingChatAdapter.complete_step` for the keys). The run stops
+    without a report entry for that item, so the runner prints these records
+    with its error (REQUIREMENTS §5.2). ``step_wait_s`` and ``run_wait_s`` are
+    the step's and the run's cumulative overload wait when the error was
+    raised, and ``cap`` names the ``limits`` key of the cap that was exceeded,
+    if that is why it stopped.
     """
 
-    def __init__(self, message: str = "", *, attempts: Sequence[Mapping[str, Any]] = ()):
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        attempts: Sequence[Mapping[str, Any]] = (),
+        step_wait_s: float | None = None,
+        run_wait_s: float | None = None,
+        cap: str | None = None,
+    ):
         super().__init__(message)
         self.attempts: tuple[dict[str, Any], ...] = tuple(dict(a) for a in attempts)
+        self.step_wait_s = step_wait_s
+        self.run_wait_s = run_wait_s
+        self.cap = cap
 
 
-class AdapterTimeout(Exception):
-    """The adapter stopped retrying because the item's wall clock ran out.
+class OverloadCapExceeded(AdapterError):
+    """Retryable failures did not recover within an overload-wait cap
+    (``adapter_retry_wait_step_s`` or ``adapter_retry_wait_run_s``, §5.2).
 
-    Not an :class:`AdapterError`: the item ends as a timeout (``no_answer``,
-    detail ``timeout``) and the run continues (REQUIREMENTS §5.2, §7.1).
+    A runner error (exit code 3), not an item timeout and not a scored
+    ``no_answer``.
     """
 
 
-class BudgetedChatAdapter(ChatAdapter, Protocol):
+class AdapterReadTimeout(AdapterError):
+    """A timeout after the connection was up, waiting for or reading the
+    response. Never retried (§5.2).
+
+    The loop decides what it is: if the counted ``item_timeout_s`` had run
+    out when it returned, the item is a timeout and the run continues;
+    otherwise it is a runner error (exit code 3).
+    """
+
+
+class RetryingChatAdapter(ChatAdapter, Protocol):
     """Optional extension of :class:`ChatAdapter` for adapters that retry.
 
-    ``complete_within`` is ``complete`` with the time left on the item's
-    wall clock, so retries stay inside ``item_timeout_s``, and a callback that
-    receives one trace record per failed, retryable attempt. It raises
-    :class:`AdapterTimeout` when the item's wall clock does not leave room for
-    another attempt. Adapters without it are called through ``complete``.
+    ``complete_step`` is ``complete`` for one step (one model round trip with
+    all its retries). It passes one record per attempt to ``on_attempt``,
+    except a lone successful first attempt: ``attempt`` (1-based), ``status``
+    (HTTP status or ``None``), ``error`` (redacted, then cut; ``None`` on
+    success), ``outcome`` (``retry``, ``cap_exceeded``, ``ok``,
+    ``read_timeout`` or ``error``), ``backoff_s`` (the wait after it, or
+    ``None``), ``timestamp`` (UTC, when the request was sent),
+    ``duration_s``, and ``step_wait_s`` / ``run_wait_s``: the step's and the
+    run's cumulative overload wait after this attempt and its backoff. The
+    loop uses ``step_wait_s`` to keep overload wait off the item's counted
+    clock. Raises :class:`AdapterError` (or a subclass) on failure.
+    Adapters without it are called through ``complete``.
     """
 
-    def complete_within(
+    def complete_step(
         self,
         messages: Sequence[Message],
-        budget_s: float,
-        on_retry: Callable[[dict[str, Any]], None],
+        on_attempt: Callable[[dict[str, Any]], None],
     ) -> str: ...
 
 
@@ -233,47 +270,40 @@ def parse_reply(text: str) -> dict[str, Any] | None:
     return obj if isinstance(obj, dict) else None
 
 
-_NO_REPLY = object()
+def _with_item_wait(record: Mapping[str, Any], item_wait_before_s: float) -> dict[str, Any]:
+    """``record`` with the item's cumulative overload wait after that attempt."""
+    return {**record, "item_wait_s": round(item_wait_before_s + float(record.get("step_wait_s") or 0.0), 6)}
 
 
-def _complete_within(
+def _call_adapter(
     adapter: ChatAdapter,
     messages: list[Message],
-    seconds: float,
-    retries: list[dict[str, Any]] | None = None,
+    on_attempt: Callable[[dict[str, Any]], None],
 ) -> Any:
-    """Call the adapter, giving up after ``seconds`` of real time.
+    """One step: call the adapter and wait for it to return, however long the
+    counted clock has left (§5.2: an in-flight call is not cut off).
 
-    An adapter with ``complete_within`` gets ``seconds`` as its budget and
-    appends its retry records to ``retries``. Its retries stay inside this one
-    call: they are not steps and add nothing to ``messages``.
+    An adapter with ``complete_step`` reports each attempt to ``on_attempt``.
+    Its retries stay inside this one call: they are not steps and add nothing
+    to ``messages``.
     """
-    box: dict[str, Any] = {}
     snapshot = [dict(m) for m in messages]
-    budgeted = getattr(adapter, "complete_within", None)
-    sink = retries if retries is not None else []
+    stepper = getattr(adapter, "complete_step", None)
+    if callable(stepper):
+        return stepper(snapshot, on_attempt)
+    return adapter.complete(snapshot)
 
-    def run() -> None:
-        try:
-            if callable(budgeted):
-                box["text"] = budgeted(snapshot, max(seconds, 0.0), sink.append)
-            else:
-                box["text"] = adapter.complete(snapshot)
-        except BaseException as e:  # handed to the caller below
-            box["error"] = e
 
-    worker = threading.Thread(target=run, name="agent-model-call", daemon=True)
-    worker.start()
-    worker.join(max(seconds, 0.0))
-    if worker.is_alive():
-        return _NO_REPLY
-    if isinstance(box.get("error"), AdapterTimeout):
-        return _NO_REPLY  # retries stopped by the item's wall clock: a timeout, not exit 3
-    if "error" in box:
-        e = box["error"]
-        attempts = e.attempts if isinstance(e, AdapterError) else ()
-        raise AdapterError(f"adapter call failed: {e!r}", attempts=attempts) from e
-    return box["text"]
+def _reraised(e: AdapterError, item_wait_before_s: float) -> AdapterError:
+    """``e`` for the runner: same kind, its attempts with the item's cumulative wait."""
+    cls = next((c for c in (OverloadCapExceeded, AdapterReadTimeout) if isinstance(e, c)), AdapterError)
+    return cls(
+        f"adapter call failed: {e!r}",
+        attempts=[_with_item_wait(a, item_wait_before_s) for a in e.attempts],
+        step_wait_s=e.step_wait_s,
+        run_wait_s=e.run_wait_s,
+        cap=e.cap,
+    )
 
 
 def run_agent(
@@ -285,27 +315,49 @@ def run_agent(
     item_timeout_s: float = LIMITS["item_timeout_s"],
     clock: Callable[[], float] = time.monotonic,
 ) -> AgentResult:
-    """Run the §5.2 loop for one item."""
+    """Run the §5.2 loop for one item.
+
+    ``item_timeout_s`` is counted on ``clock`` minus the overload wait the
+    adapter reports (``step_wait_s`` of its attempt records).
+    """
     names = task.field_names
     messages = build_messages(task)
-    deadline = clock() + item_timeout_s
+    started = clock()
+    overload_s = 0.0  # the item's cumulative overload wait (not counted)
     result = AgentResult(final_fields=None, timeout=False, invalid_final_submitted=False, steps=0)
 
+    def counted() -> float:
+        return clock() - started - overload_s
+
     while result.steps < max_steps:
-        remaining = deadline - clock()
-        if remaining <= 0:
+        if counted() >= item_timeout_s:
             result.timeout = True
             break
-        retries: list[dict[str, Any]] = []
+        step_no = result.steps + 1
+        wait_before = overload_s
+        step_wait = 0.0
+        records: list[dict[str, Any]] = []
+
+        def on_attempt(record: dict[str, Any]) -> None:
+            nonlocal step_wait
+            step_wait = max(step_wait, float(record.get("step_wait_s") or 0.0))
+            records.append(_with_item_wait(record, wait_before))
+
         try:
-            reply = _complete_within(adapter, messages, remaining, retries)
-        finally:
-            # Only what was recorded before the loop stops waiting for this call.
-            result.events.extend(
-                {"step": result.steps + 1, "kind": "adapter_retry", **r} for r in list(retries)
-            )
-        if reply is _NO_REPLY or clock() > deadline:
-            result.timeout = True  # a reply after the deadline is not used
+            reply = _call_adapter(adapter, messages, on_attempt)
+        except AdapterError as e:
+            overload_s = wait_before + max(step_wait, e.step_wait_s or 0.0)
+            result.events.extend({"step": step_no, "kind": "adapter_retry", **r} for r in records)
+            if isinstance(e, AdapterReadTimeout) and counted() >= item_timeout_s:
+                result.timeout = True  # read timeout after the counted deadline: item timeout
+                break
+            raise _reraised(e, wait_before) from e
+        except Exception as e:
+            raise AdapterError(f"adapter call failed: {e!r}") from e
+        overload_s = wait_before + step_wait
+        result.events.extend({"step": step_no, "kind": "adapter_retry", **r} for r in records)
+        if counted() > item_timeout_s:
+            result.timeout = True  # a reply after the counted deadline is not used
             break
         if not isinstance(reply, str):
             raise AdapterError(f"adapter returned {type(reply).__name__}, not text")

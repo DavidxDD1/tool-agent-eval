@@ -29,11 +29,13 @@ written; 2 suite validation failed (nothing written, no run directory); 3
 configuration or runner error, e.g. no ``TOOL_AGENT_EVAL_MODEL``, no
 ``OPENAI_API_KEY`` for the production adapter, unknown ``--item``, unreadable
 ``--baseline`` / ``--replay`` run (all checked before the run directory exists
-or anything is prefetched), or an adapter failure mid-run, i.e. transient
-retries exhausted or an error that is not retried (the reports are then
-written with ``complete: false``, ``official: false``). Exit 3 never updates
-``runs/LATEST``. Retries stopped because the item's wall clock ran out make
-that item a timeout (``no_answer``), not exit 3.
+or anything is prefetched), or an adapter failure mid-run, i.e. an
+overload-wait cap (``adapter_retry_wait_step_s`` / ``adapter_retry_wait_run_s``)
+exceeded or an error that is not retried (the reports are then written with
+``complete: false``, ``official: false``; the failing item has no entry and
+its per-attempt records go to stderr). Exit 3 never updates ``runs/LATEST``.
+Only the counted ``item_timeout_s`` running out makes an item a timeout
+(``no_answer``); overload wait is not counted (§5.2).
 """
 
 from __future__ import annotations
@@ -275,11 +277,9 @@ def _grade_item(
         "tool_calls": [
             {"step": c["step"], "name": c["name"], "ok": c["ok"], "error": c["error"]} for c in tools.trace
         ],
-        # Transient adapter failures retried within a step (§5.2); no key, no page text.
+        # Every attempt of the steps that needed a retry (§5.2); no key, no page text.
         "adapter_retries": [
-            {k: e[k] for k in ("step", "attempt", "status", "error", "outcome", "backoff_s")}
-            for e in result.events
-            if e["kind"] == "adapter_retry"
+            {k: e.get(k) for k in ATTEMPT_KEYS} for e in result.events if e["kind"] == "adapter_retry"
         ],
         "content_hashes": [
             {
@@ -292,14 +292,41 @@ def _grade_item(
     }
 
 
-def attempt_lines(item_id: str, attempts: Sequence[Mapping[str, Any]]) -> list[str]:
-    """One line per adapter attempt of the failed item: attempt, status
-    (``null`` when there was no HTTP status) and the already redacted error."""
-    return [
-        f"item {item_id} attempt {a['attempt']} status {json.dumps(a['status'])} "
-        f"error {json.dumps(a['error'], ensure_ascii=False)}"
-        for a in attempts
+# Per-attempt record keys, in report and error-output order (§5.2).
+ATTEMPT_KEYS = (
+    "step",
+    "attempt",
+    "status",
+    "error",
+    "outcome",
+    "backoff_s",
+    "timestamp",
+    "duration_s",
+    "item_wait_s",
+    "step_wait_s",
+    "run_wait_s",
+)
+
+
+def attempt_lines(item_id: str, error: AdapterError) -> list[str]:
+    """The failed item's per-attempt records, one line each (attempt, status
+    (``null`` without an HTTP status), the already redacted error, outcome,
+    backoff, timestamp, duration and the item / step / run cumulative
+    overload wait), then one line with the step and run totals and the cap
+    that was exceeded (``null`` if none)."""
+    lines = [
+        f"item {item_id} attempt {a.get('attempt')} status {json.dumps(a.get('status'))} "
+        f"error {json.dumps(a.get('error'), ensure_ascii=False)} "
+        + " ".join(f"{k} {json.dumps(a.get(k), ensure_ascii=False)}" for k in ATTEMPT_KEYS[4:])
+        for a in error.attempts
     ]
+    if error.attempts or error.cap is not None:
+        lines.append(
+            f"item {item_id} overload wait step_wait_s {json.dumps(error.step_wait_s)} "
+            f"run_wait_s {json.dumps(error.run_wait_s)} cap {json.dumps(error.cap)}"
+            + (f" cap_s {LIMITS[error.cap]}" if error.cap in LIMITS else "")
+        )
+    return lines
 
 
 def run_item(
@@ -436,7 +463,7 @@ def main(
     except AdapterError as e:
         failure = str(e)
         # The item has no report entry; its per-attempt record goes out with the error (§5.2).
-        failure_lines = attempt_lines(item["id"], e.attempts)
+        failure_lines = attempt_lines(item["id"], e)
 
     complete = failure is None and len(results) == len(items)
     official = official_eligible and complete

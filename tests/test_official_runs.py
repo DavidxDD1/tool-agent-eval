@@ -118,7 +118,8 @@ def test_official_frozen_run_without_history(tmp_path):
         assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", report[k])
     assert report["model"] == "scripted-test-model" and report["temperature"] == 0
     assert report["limits"] == {"max_steps": 8, "item_timeout_s": 120, "fetch_timeout_s": 20,
-                                "max_body_bytes": 2000000, "model_text_chars": 32000}
+                                "max_body_bytes": 2000000, "model_text_chars": 32000,
+                                "adapter_retry_wait_step_s": 1800, "adapter_retry_wait_run_s": 14400}
     assert (report["n_total"], report["n_passed"], report["n_failed"]) == (N, N, 0)
     assert report["success_rate"] == 1.0 and report["mean_value_score"] == 1.0
     assert report["failure_taxonomy"] == {k: 0 for k in FAILURE_TYPES}

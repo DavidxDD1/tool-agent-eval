@@ -1,8 +1,10 @@
-"""Bounded transient retries of the production adapter (REQUIREMENTS §5.2, §7.1).
+"""Transient retries and overload wait of the production adapter
+(REQUIREMENTS §4, §5.2, §5.4, §7.1, §7.3).
 
 Offline: requests go to a scripted fake transport, or through the real
-``urllib_transport`` with the socket layer faked. Backoff waits and the wall
-clock are injected; nothing sleeps for real.
+``urllib_transport`` with the socket layer faked. The monotonic clock, the
+backoff ``sleep`` and the attempt timestamps are injected; nothing sleeps for
+real (the 2 + 5 + 15 + ... + 300 s backoffs only move a fake clock).
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ import json
 import socket
 import traceback
 import urllib.error
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -20,17 +23,21 @@ from tool_agent_eval import openai_chat, runner
 from tool_agent_eval.agent import (
     MODEL_ENV,
     AdapterError,
-    AdapterTimeout,
+    AdapterReadTimeout,
+    OverloadCapExceeded,
     agent_task,
     build_messages,
     run_agent,
 )
+from tool_agent_eval.grader import grade
 from tool_agent_eval.openai_chat import (
     API_KEY_ENV,
+    REQUEST_TIMEOUT_S,
     RETRY_BACKOFF_S,
     RETRY_STATUSES,
     OpenAIChatAdapter,
     TransientConnectionError,
+    backoff_s,
     urllib_transport,
 )
 from tool_agent_eval.tools import LIMITS, ItemTools
@@ -41,7 +48,11 @@ KEY = "sk-test-SECRET-0123456789abcdef"
 MODEL = "gpt-test-model"
 ENV = {MODEL_ENV: MODEL, API_KEY_ENV: KEY}
 URL = "https://api.openai.com/v1/chat/completions"
-BUDGET = LIMITS["item_timeout_s"]
+STEP_CAP = LIMITS["adapter_retry_wait_step_s"]
+RUN_CAP = LIMITS["adapter_retry_wait_run_s"]
+EPOCH = datetime(2026, 12, 3, tzinfo=timezone.utc)
+# Backoffs of the first 11 failures of a step: 2+5+15+30+60+120 + 5*300 = 1732.
+ELEVEN_BACKOFFS = [2, 5, 15, 30, 60, 120, 300, 300, 300, 300, 300]
 
 
 def text_resp(text):
@@ -58,7 +69,8 @@ def native(script):
 
 
 class Clock:
-    """Fake monotonic clock; ``sleep`` advances it and records the wait."""
+    """Fake monotonic clock; ``sleep`` advances it and records the wait;
+    ``now`` is the matching UTC wall time for attempt timestamps."""
 
     def __init__(self, t=500.0):
         self.t = t
@@ -70,6 +82,13 @@ class Clock:
     def sleep(self, s):
         self.sleeps.append(s)
         self.t += s
+
+    def now(self):
+        return EPOCH + timedelta(seconds=self.t)
+
+
+def stamp(t):
+    return (EPOCH + timedelta(seconds=t)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
 class Transport:
@@ -101,21 +120,35 @@ class Transport:
         return [c["raw"] for c in self.calls]
 
 
-def make_adapter(transport, clock=None):
+def after(clock, seconds, response):
+    """A transport entry that is in flight for ``seconds`` of fake clock, then returns or raises."""
+
+    def f():
+        clock.t += seconds
+        return response
+
+    return f
+
+
+def make_adapter(transport, clock=None, **kw):
     clock = clock or Clock()
-    return OpenAIChatAdapter(MODEL, KEY, transport=transport, clock=clock, sleep=clock.sleep), clock
+    return OpenAIChatAdapter(MODEL, KEY, transport=transport, clock=clock, sleep=clock.sleep, now=clock.now, **kw), clock
 
 
 def messages():
     return build_messages(agent_task(item()))
 
 
-def call(adapter, budget=BUDGET):
+def call(adapter):
     records: list[dict] = []
     try:
-        return adapter.complete_within(messages(), budget, records.append), records
+        return adapter.complete_step(messages(), records.append), records
     finally:
         call.records = records
+
+
+def outcomes(records):
+    return [r["outcome"] for r in records]
 
 
 OVERLOADED_BODIES = [
@@ -128,7 +161,7 @@ OVERLOADED_BODIES = [
 
 
 # --------------------------------------------------------------------------
-# What is retried
+# What is retried, and the records
 # --------------------------------------------------------------------------
 
 
@@ -140,8 +173,17 @@ def test_retryable_status_then_success(status):
     text, records = call(a)
     assert text == "ok" and len(t.calls) == 2 and clock.sleeps == [2]
     assert records == [
-        {"attempt": 1, "status": status, "error": f"HTTP {status}: busy", "outcome": "retry", "backoff_s": 2}
+        {"attempt": 1, "status": status, "error": f"HTTP {status}: busy", "outcome": "retry", "backoff_s": 2,
+         "timestamp": stamp(500), "duration_s": 0.0, "step_wait_s": 2.0, "run_wait_s": 2.0},
+        {"attempt": 2, "status": 200, "error": None, "outcome": "ok", "backoff_s": None,
+         "timestamp": stamp(502), "duration_s": 0.0, "step_wait_s": 2.0, "run_wait_s": 2.0},
     ]
+
+
+def test_lone_first_attempt_success_has_no_record():
+    t = Transport([text_resp("ok")])
+    a, _ = make_adapter(t)
+    assert call(a) == ("ok", [])
 
 
 @pytest.mark.parametrize("kind", ["connect_timeout", "connection_reset"])
@@ -151,6 +193,7 @@ def test_connection_timeout_or_reset_then_success(kind):
     text, records = call(a)
     assert text == "ok" and clock.sleeps == [2]
     assert records[0]["status"] is None and records[0]["error"].startswith(kind)
+    assert outcomes(records) == ["retry", "ok"]
 
 
 @pytest.mark.parametrize("body", OVERLOADED_BODIES)
@@ -163,10 +206,14 @@ def test_2xx_overloaded_error_object_then_success(body):
 
 
 def test_every_attempt_sends_identical_bytes_with_temperature_0():
-    t = Transport([(503, b""), (429, b""), TransientConnectionError("connection_reset"), text_resp("ok")])
+    t = Transport([
+        (503, b""), (429, b""), TransientConnectionError("connection_reset"), (500, b""),
+        (200, OVERLOADED_BODIES[0]), (502, b""), TransientConnectionError("connect_timeout"), (504, b""),
+        text_resp("ok"),
+    ])
     a, clock = make_adapter(t)
     assert call(a)[0] == "ok"
-    assert len(t.calls) == 4 and clock.sleeps == list(RETRY_BACKOFF_S) == [2, 5, 15]
+    assert len(t.calls) == 9 and clock.sleeps == [2, 5, 15, 30, 60, 120, 300, 300]
     assert len(set(t.bodies)) == 1
     body = json.loads(t.bodies[0])
     assert body["temperature"] == 0 and type(body["temperature"]) is int
@@ -174,23 +221,24 @@ def test_every_attempt_sends_identical_bytes_with_temperature_0():
     assert all(c["headers"] == t.calls[0]["headers"] for c in t.calls)
 
 
-def test_retries_exhausted_is_adapter_error_after_three_retries():
-    t = Transport([(503, {"error": {"message": "unavailable"}})] * 4)
+def test_backoff_sequence_then_300_s_every_time_with_no_attempt_cap():
+    assert RETRY_BACKOFF_S == (2, 5, 15, 30, 60, 120)
+    assert [backoff_s(n) for n in range(1, 8)] == [2, 5, 15, 30, 60, 120, 300]
+    assert all(backoff_s(n) == 300 for n in range(7, 200))
+    # 11 failures in a row are well past the old 3-retry cap; the 12th attempt succeeds.
+    t = Transport([(503, b"")] * 11 + [text_resp("ok")])
     a, clock = make_adapter(t)
-    with pytest.raises(AdapterError) as e:
-        call(a)
-    assert len(t.calls) == 4 and clock.sleeps == [2, 5, 15]
-    assert "after 4 attempts" in str(e.value) and "3 retries exhausted" in str(e.value) and "HTTP 503" in str(e.value)
-    assert [r["outcome"] for r in call.records] == ["retry", "retry", "retry", "exhausted"]
-    assert [r["attempt"] for r in call.records] == [1, 2, 3, 4]
-    assert [r["backoff_s"] for r in call.records] == [2, 5, 15, None]
-    assert e.value.attempts == tuple(
-        {"attempt": n, "status": 503, "error": "HTTP 503: unavailable"} for n in (1, 2, 3, 4)
-    )
+    text, records = call(a)
+    assert text == "ok" and len(t.calls) == 12
+    assert clock.sleeps == ELEVEN_BACKOFFS and sum(ELEVEN_BACKOFFS) == 1732
+    assert [r["backoff_s"] for r in records] == [*ELEVEN_BACKOFFS, None]
+    assert [r["attempt"] for r in records] == list(range(1, 13))
+    assert outcomes(records) == ["retry"] * 11 + ["ok"]
+    assert records[-1]["step_wait_s"] == 1732.0
 
 
 def test_retry_after_header_is_ignored(monkeypatch):
-    """A 429 with ``Retry-After: 60`` through the real urllib transport still waits 2 s."""
+    """429s with ``Retry-After`` through the real urllib transport still follow 2, 5, 15 s."""
     seen = []
 
     class _Resp(io.BytesIO):
@@ -204,17 +252,26 @@ def test_retry_after_header_is_ignored(monkeypatch):
 
     def fake_open(req, timeout):
         seen.append(req.data)
-        if len(seen) == 1:
+        if len(seen) <= 3:
             hdrs = http.client.HTTPMessage()
-            hdrs["Retry-After"] = "60"
+            hdrs["Retry-After"] = ["60", "1", "3600"][len(seen) - 1]
             raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", hdrs, io.BytesIO(b"{}"))
         return _Resp(json.dumps(text_resp("ok")[1]).encode())
 
     monkeypatch.setattr(openai_chat, "_open", fake_open)
     clock = Clock()
-    a = OpenAIChatAdapter(MODEL, KEY, clock=clock, sleep=clock.sleep)
+    a = OpenAIChatAdapter(MODEL, KEY, clock=clock, sleep=clock.sleep, now=clock.now)
     assert call(a)[0] == "ok"
-    assert clock.sleeps == [2] and seen[0] == seen[1]
+    assert clock.sleeps == [2, 5, 15] and len(set(seen)) == 1
+
+
+def test_transport_timeout_is_fixed_not_the_time_left_on_the_item():
+    clock = Clock()
+    t = Transport([after(clock, 100, (503, b"")), after(clock, 100, text_resp("ok"))])
+    a, _ = make_adapter(t, clock)
+    call(a)
+    assert REQUEST_TIMEOUT_S == 120
+    assert [c["timeout"] for c in t.calls] == [120, 120]
 
 
 # --------------------------------------------------------------------------
@@ -248,9 +305,11 @@ def test_retry_after_header_is_ignored(monkeypatch):
 def test_not_retried_fails_at_once(resp):
     t = Transport([resp, text_resp("never sent")])
     a, clock = make_adapter(t)
-    with pytest.raises(AdapterError):
+    with pytest.raises(AdapterError) as e:
         call(a)
-    assert len(t.calls) == 1 and clock.sleeps == [] and call.records == []
+    assert not isinstance(e.value, (OverloadCapExceeded, AdapterReadTimeout))
+    assert len(t.calls) == 1 and clock.sleeps == []
+    assert outcomes(call.records) == ["error"] and e.value.step_wait_s == 0.0
 
 
 def test_temperature_rejection_is_not_retried_and_temperature_is_never_dropped():
@@ -264,20 +323,21 @@ def test_temperature_rejection_is_not_retried_and_temperature_is_never_dropped()
 
 
 @pytest.mark.parametrize(
-    "exc",
+    "exc, kind",
     [
-        TimeoutError("timed out after connecting"),  # read timeout before the item deadline
-        http.client.RemoteDisconnected("Remote end closed connection without response"),
-        ConnectionRefusedError("refused"),
-        urllib.error.URLError(OSError("Name or service not known")),
+        (TimeoutError("timed out after connecting"), AdapterReadTimeout),  # read timeout
+        (http.client.RemoteDisconnected("Remote end closed connection without response"), AdapterError),
+        (ConnectionRefusedError("refused"), AdapterError),
+        (urllib.error.URLError(OSError("Name or service not known")), AdapterError),
     ],
 )
-def test_other_transport_failures_are_not_retried(exc):
+def test_other_transport_failures_are_not_retried(exc, kind):
     t = Transport([exc, text_resp("never sent")])
-    a = OpenAIChatAdapter(MODEL, KEY, transport=t, timeout_s=30, clock=Clock(), sleep=Clock().sleep)
-    with pytest.raises(AdapterError):
+    a, clock = make_adapter(t)
+    with pytest.raises(kind) as e:
         call(a)
-    assert len(t.calls) == 1
+    assert type(e.value) is kind
+    assert len(t.calls) == 1 and clock.sleeps == []
 
 
 def test_non_retryable_after_a_retry_stops_at_once():
@@ -288,10 +348,11 @@ def test_non_retryable_after_a_retry_stops_at_once():
     assert len(t.calls) == 2 and clock.sleeps == [2]
     assert "HTTP 401" in str(e.value) and "attempt 2" in str(e.value)
     # The earlier retryable 502 travels with the error, not only the final 401.
-    assert e.value.attempts == (
-        {"attempt": 1, "status": 502, "error": "HTTP 502"},
-        {"attempt": 2, "status": 401, "error": "chat completions request failed: HTTP 401: bad key"},
-    )
+    assert [(r["attempt"], r["status"], r["error"], r["outcome"]) for r in e.value.attempts] == [
+        (1, 502, "HTTP 502", "retry"),
+        (2, 401, "chat completions request failed: HTTP 401: bad key", "error"),
+    ]
+    assert e.value.attempts[1]["step_wait_s"] == 2.0 and e.value.cap is None
 
 
 @pytest.mark.parametrize(
@@ -304,7 +365,7 @@ def test_non_retryable_after_a_retry_stops_at_once():
 )
 def test_any_non_retryable_after_a_retry_carries_every_attempt(last, status):
     t = Transport([(503, b""), last, text_resp("never")])
-    a = OpenAIChatAdapter(MODEL, KEY, transport=t, timeout_s=30, clock=Clock(), sleep=Clock().sleep)
+    a, _ = make_adapter(t)
     with pytest.raises(AdapterError) as e:
         call(a)
     assert [(r["attempt"], r["status"]) for r in e.value.attempts] == [(1, 503), (2, status)]
@@ -316,63 +377,254 @@ def test_first_attempt_failure_carries_its_one_attempt():
     a, _ = make_adapter(t)
     with pytest.raises(AdapterError) as e:
         call(a)
-    assert e.value.attempts == ({"attempt": 1, "status": 401, "error": "chat completions request failed: HTTP 401: bad key"},)
+    assert e.value.attempts == ({
+        "attempt": 1, "status": 401, "error": "chat completions request failed: HTTP 401: bad key",
+        "outcome": "error", "backoff_s": None, "timestamp": stamp(500), "duration_s": 0.0,
+        "step_wait_s": 0.0, "run_wait_s": 0.0,
+    },)
 
 
 # --------------------------------------------------------------------------
-# The item's wall clock
+# Overload-wait caps (strictly greater)
 # --------------------------------------------------------------------------
 
 
-def test_per_attempt_timeout_is_the_time_left_on_the_item():
+def test_step_cap_next_backoff_would_exceed_stops_without_waiting_or_trying():
+    assert STEP_CAP == 1800 and RUN_CAP == 14400
+    t = Transport([(503, b"")] * 12 + [text_resp("never")])
+    a, clock = make_adapter(t)
+    with pytest.raises(OverloadCapExceeded) as e:
+        call(a)
+    # After 12 failures: 1732 s waited, and 1732 + 300 > 1800 -> no 12th backoff, no 13th attempt.
+    assert len(t.calls) == 12 and clock.sleeps == ELEVEN_BACKOFFS
+    assert e.value.cap == "adapter_retry_wait_step_s"
+    assert e.value.step_wait_s == 1732.0 and e.value.run_wait_s == 1732.0
+    assert outcomes(e.value.attempts) == ["retry"] * 11 + ["cap_exceeded"]
+    assert e.value.attempts[-1]["backoff_s"] is None
+    assert "would exceed with the next 300 s backoff adapter_retry_wait_step_s" in str(e.value)
+    assert call.records == list(e.value.attempts)
+
+
+def test_step_cap_reached_exactly_by_a_backoff_still_continues():
     clock = Clock()
-    t = Transport([(503, b""), text_resp("ok")], clock=clock, cost=30)
+    # Attempt 1 is in flight for 68 s: 68 + 1732 == 1800, equal to the cap.
+    t = Transport([after(clock, 68, (503, b""))] + [(503, b"")] * 10 + [text_resp("ok")])
     a, _ = make_adapter(t, clock)
-    call(a, budget=100)
-    assert [c["timeout"] for c in t.calls] == [100, 100 - 30 - 2]
+    text, records = call(a)
+    assert text == "ok" and len(t.calls) == 12 and clock.sleeps == ELEVEN_BACKOFFS
+    assert records[-2]["step_wait_s"] == 1800.0 == STEP_CAP
+    assert outcomes(records) == ["retry"] * 11 + ["ok"]
 
 
-def test_backoff_reaching_the_deadline_stops_as_timeout_not_exhaustion():
+def test_step_cap_equal_then_another_failure_stops():
     clock = Clock()
-    # Attempt 1 fails at +60 s, waits 2 s; attempt 2 fails at +122 s: no room for the 5 s backoff.
-    t = Transport([(503, b""), (503, b""), text_resp("never")], clock=clock, cost=60)
+    t = Transport([after(clock, 68, (503, b""))] + [(503, b"")] * 11 + [text_resp("never")])
     a, _ = make_adapter(t, clock)
-    with pytest.raises(AdapterTimeout) as e:
-        call(a, budget=120)
-    assert not isinstance(e.value, AdapterError)
-    assert len(t.calls) == 2 and clock.sleeps == [2]
-    assert [r["outcome"] for r in call.records] == ["retry", "timeout"]
+    with pytest.raises(OverloadCapExceeded) as e:
+        call(a)
+    assert len(t.calls) == 12 and e.value.step_wait_s == 1800.0
+    assert e.value.cap == "adapter_retry_wait_step_s"
 
 
-def test_backoff_ending_exactly_at_the_deadline_also_stops():
+@pytest.mark.parametrize("seconds, stops", [(1798, False), (1798.5, True), (1800, True), (1800.5, True)])
+def test_step_cap_by_a_long_failed_attempt(seconds, stops):
     clock = Clock()
-    t = Transport([(503, b""), text_resp("never")], clock=clock, cost=118)
+    t = Transport([after(clock, seconds, (503, b"")), text_resp("ok")])
     a, _ = make_adapter(t, clock)
-    with pytest.raises(AdapterTimeout):
-        call(a, budget=120)  # 118 + 2 == 120: the next attempt would have no time
+    if not stops:  # 1798 + 2 == 1800: equal, waits and tries again
+        assert call(a)[0] == "ok" and clock.sleeps == [2]
+        return
+    with pytest.raises(OverloadCapExceeded) as e:
+        call(a)
     assert len(t.calls) == 1 and clock.sleeps == []
+    assert e.value.cap == "adapter_retry_wait_step_s" and e.value.step_wait_s == seconds
+    why = "exceeds" if seconds > STEP_CAP else "would exceed with the next 2 s backoff"
+    assert why in str(e.value)
 
 
-def test_read_timeout_at_the_deadline_is_a_timeout():
+def _step_with_one_slow_failure(a, clock, t, seconds):
+    t.responses += [after(clock, seconds, (503, b"")), text_resp("ok")]
+    return call(a)
+
+
+def test_run_cap_accumulates_across_steps_and_equal_continues():
     clock = Clock()
-
-    def hang():
-        clock.t += 120
-        return TimeoutError("timed out")
-
-    t = Transport([hang])
-    a, _ = make_adapter(t, clock)
-    with pytest.raises(AdapterTimeout):
-        call(a, budget=120)
-    assert len(t.calls) == 1
-
-
-def test_no_budget_left_makes_no_request():
     t = Transport([])
-    a, _ = make_adapter(t)
-    with pytest.raises(AdapterTimeout):
-        call(a, budget=0)
-    assert t.calls == []
+    a, _ = make_adapter(t, clock)
+    for _ in range(8):  # 8 steps of 1790 + 2 s: each under the step cap; run total 14336
+        assert _step_with_one_slow_failure(a, clock, t, 1790)[0] == "ok"
+    assert a.run_wait_s == 14336
+    # 14336 + 62 + 2 == 14400: equal to the run cap, still waits and retries.
+    text, records = _step_with_one_slow_failure(a, clock, t, 62)
+    assert text == "ok" and records[0]["run_wait_s"] == 14400.0 == RUN_CAP
+    assert records[0]["step_wait_s"] == 64.0
+    # Any further failure: 14400 + 2 > 14400.
+    n = len(t.calls)
+    t.responses += [(503, b""), text_resp("never")]
+    with pytest.raises(OverloadCapExceeded) as e:
+        call(a)
+    assert len(t.calls) == n + 1 and e.value.cap == "adapter_retry_wait_run_s"
+    assert e.value.step_wait_s == 0.0 and e.value.run_wait_s == 14400.0
+
+
+def test_run_cap_exceeded_by_a_failed_attempt_stops_at_once():
+    clock = Clock()
+    t = Transport([])
+    a, _ = make_adapter(t, clock)
+    for _ in range(8):
+        _step_with_one_slow_failure(a, clock, t, 1790)
+    sleeps = len(clock.sleeps)
+    t.responses += [after(clock, 64.5, (503, b"")), text_resp("never")]
+    with pytest.raises(OverloadCapExceeded) as e:
+        call(a)
+    assert e.value.cap == "adapter_retry_wait_run_s" and len(clock.sleeps) == sleeps
+    assert e.value.run_wait_s == 14400.5 and "exceeds adapter_retry_wait_run_s" in str(e.value)
+
+
+def test_success_and_non_retryable_durations_are_not_overload_wait():
+    clock = Clock()
+    t = Transport([after(clock, 50, (503, b"")), after(clock, 40, text_resp("ok"))])
+    a, _ = make_adapter(t, clock)
+    _, records = call(a)
+    assert [r["duration_s"] for r in records] == [50.0, 40.0]
+    assert records[-1]["step_wait_s"] == 52.0 and a.run_wait_s == 52.0
+    t.responses += [after(clock, 30, (401, b""))]
+    with pytest.raises(AdapterError):
+        call(a)
+    assert a.run_wait_s == 52.0
+
+
+# --------------------------------------------------------------------------
+# The agent loop: overload wait is off the item's counted clock
+# --------------------------------------------------------------------------
+
+
+def _live(it):
+    from tool_agent_eval.runner import LiveSnapshots
+
+    from agent_fakes import ok_prefetch
+
+    return LiveSnapshots([tuple(ok_prefetch(it["id"], u)) for u in it["source_urls"]])
+
+
+def _loop(transport, clock):
+    a, _ = make_adapter(transport, clock)
+    it = item()
+    tools = ItemTools(it, _live(it))
+    res = run_agent(agent_task(it), tools, a, clock=clock)
+    return res, tools, it
+
+
+def _retries(res):
+    return [e for e in res.events if e["kind"] == "adapter_retry"]
+
+
+def test_loop_retry_is_not_a_step_and_not_in_the_conversation():
+    replies = native(GOOD_SCRIPT)
+    clock = Clock()
+    t = Transport([(503, b""), replies[0], TransientConnectionError("connect_timeout"), *replies[1:]])
+    res, _, _ = _loop(t, clock)
+    assert res.final_fields is not None and res.timeout is False
+    assert res.steps == len(GOOD_SCRIPT) == 5 and len(t.calls) == 7 and clock.sleeps == [2, 2]
+    assert [(e["step"], e["attempt"], e["status"], e["outcome"], e["item_wait_s"]) for e in _retries(res)] == [
+        (1, 1, 503, "retry", 2.0),
+        (1, 2, 200, "ok", 2.0),
+        (2, 1, None, "retry", 4.0),  # the item's total carries across steps
+        (2, 2, 200, "ok", 4.0),
+    ]
+    # The retried attempt of each step sent the same bytes as the failed one.
+    assert t.bodies[0] == t.bodies[1] and t.bodies[2] == t.bodies[3]
+    # Failed attempts added nothing: step 2 sees system, user, one assistant tool call, one tool result.
+    sent = json.loads(t.bodies[3])["messages"]
+    assert [m["role"] for m in sent] == ["system", "user", "assistant", "tool"]
+
+
+def test_overload_wait_does_not_consume_the_item_timer():
+    clock = Clock()
+    replies = native(GOOD_SCRIPT)
+    # Before every step a 503 that is in flight for 100 s, then a 2 s backoff: 510 s of wall clock.
+    t = Transport([r for reply in replies for r in (after(clock, 100, (503, b"")), reply)])
+    res, tools, it = _loop(t, clock)
+    assert clock.t - 500 == 510 > LIMITS["item_timeout_s"]
+    assert res.timeout is False and res.steps == 5 and res.final_fields is not None
+    assert grade(it, res.final_fields, tools.trace, timeout=res.timeout).passed
+    assert _retries(res)[-1]["item_wait_s"] == 510.0
+
+
+def test_successful_calls_still_consume_the_item_timer():
+    clock = Clock()
+    replies = native(GOOD_SCRIPT)
+    # Each step: 100 s of overload (not counted), then a reply that takes 30 s (counted).
+    t = Transport([r for reply in replies for r in (after(clock, 100, (503, b"")), after(clock, 30, reply))])
+    res, tools, it = _loop(t, clock)
+    # Counted: 30, 60, 90, 120 (== the limit: kept), then no time for step 5.
+    assert res.timeout is True and res.steps == 4 and res.final_fields is None and len(t.calls) == 8
+    g = grade(it, res.final_fields, tools.trace, timeout=res.timeout)
+    assert (g.failure_type, g.detail_code) == ("no_answer", "timeout")
+
+
+def _one_slow_step(clock, seconds=110):
+    return after(clock, seconds, native(GOOD_SCRIPT)[0])
+
+
+def test_m1_in_flight_retryable_failure_past_the_deadline_is_overload_and_the_item_continues():
+    clock = Clock()
+    replies = native(GOOD_SCRIPT)
+    # Step 1 counts 110 s. Step 2's first attempt is in flight across the counted deadline (50 s), fails
+    # with a 503: overload, not counted. The retry succeeds in 5 s: counted 115 s, the item goes on.
+    t = Transport([_one_slow_step(clock), after(clock, 50, (503, b"")), after(clock, 5, replies[1]), *replies[2:]])
+    res, tools, it = _loop(t, clock)
+    assert res.timeout is False and res.steps == 5 and res.final_fields is not None
+    assert grade(it, res.final_fields, tools.trace, timeout=res.timeout).passed
+    assert [(e["step"], e["outcome"], e["duration_s"]) for e in _retries(res)] == [
+        (2, "retry", 50.0), (2, "ok", 5.0)
+    ]
+
+
+def test_m1_success_after_the_deadline_is_counted_discarded_and_a_timeout():
+    clock = Clock()
+    replies = native(GOOD_SCRIPT)
+    t = Transport([_one_slow_step(clock), after(clock, 20, replies[1]), text_resp("never")])
+    res, tools, it = _loop(t, clock)
+    assert res.timeout is True and res.steps == 1 and len(t.calls) == 2
+    assert [c["name"] for c in tools.trace] == ["fetch_url"]  # step 2's reply was not used
+    g = grade(it, res.final_fields, tools.trace, timeout=res.timeout)
+    assert (g.failure_type, g.detail_code) == ("no_answer", "timeout")
+
+
+def test_m1_success_after_retries_past_the_deadline_is_a_timeout():
+    clock = Clock()
+    t = Transport([_one_slow_step(clock), after(clock, 50, (503, b"")), after(clock, 11, native(GOOD_SCRIPT)[1])])
+    res, _, _ = _loop(t, clock)  # counted 110 + 11 = 121 > 120
+    assert res.timeout is True and res.steps == 1 and outcomes(_retries(res)) == ["retry", "ok"]
+
+
+def test_m1_read_timeout_after_the_deadline_is_an_item_timeout():
+    clock = Clock()
+    t = Transport([_one_slow_step(clock), after(clock, 20, TimeoutError("timed out")), text_resp("never")])
+    res, _, _ = _loop(t, clock)
+    assert res.timeout is True and res.steps == 1 and len(t.calls) == 2
+    assert outcomes(_retries(res)) == ["read_timeout"]
+
+
+def test_m1_read_timeout_before_the_deadline_is_exit_3_even_past_the_wall_clock():
+    clock = Clock()
+    # 300 s of overload, then a read timeout 10 s into the counted clock: wall 310 s, counted 10 s.
+    t = Transport([after(clock, 300, (503, b"")), after(clock, 8, TimeoutError("timed out")), text_resp("never")])
+    with pytest.raises(AdapterReadTimeout) as e:
+        _loop(t, clock)
+    assert [(a["outcome"], a["item_wait_s"]) for a in e.value.attempts] == [("retry", 302.0), ("read_timeout", 302.0)]
+
+
+def test_loop_cap_exceeded_raises_with_item_wait_in_every_record():
+    clock = Clock()
+    replies = native(GOOD_SCRIPT)
+    t = Transport([(503, b""), replies[0]] + [(503, b"")] * 12)
+    with pytest.raises(OverloadCapExceeded) as e:
+        _loop(t, clock)
+    assert len(e.value.attempts) == 12 and e.value.cap == "adapter_retry_wait_step_s"
+    # Step 1 waited 2 s; step 2's records carry the item total.
+    assert e.value.attempts[-1]["item_wait_s"] == 1734.0 and e.value.attempts[-1]["step_wait_s"] == 1732.0
 
 
 # --------------------------------------------------------------------------
@@ -380,16 +632,17 @@ def test_no_budget_left_makes_no_request():
 # --------------------------------------------------------------------------
 
 
-def test_key_never_in_retry_records_or_exhaustion_error():
+def test_key_never_in_retry_records_or_cap_error():
     leak = {"error": {"message": f"overloaded; Authorization: Bearer {KEY} key={KEY}"}}
-    t = Transport([(200, leak), (429, leak), TransientConnectionError("connection_reset", f"key={KEY}"), (503, leak)])
+    script = [(200, leak), (429, leak), TransientConnectionError("connection_reset", f"key={KEY}"), (503, leak)] * 3
+    t = Transport(script)
     a, _ = make_adapter(t)
-    with pytest.raises(AdapterError) as e:
+    with pytest.raises(OverloadCapExceeded) as e:
         call(a)
     text = "".join(traceback.format_exception(e.value)) + json.dumps(call.records) + json.dumps(e.value.attempts)
-    assert KEY not in text and KEY[:12] not in text and "[REDACTED]" in text
+    assert KEY not in text and KEY[:12] not in text and KEY[:8] not in text and "[REDACTED]" in text
     assert KEY not in repr(a)
-    assert len(e.value.attempts) == 4 and all("[REDACTED]" in r["error"] for r in e.value.attempts)
+    assert len(e.value.attempts) == 12 and all("[REDACTED]" in r["error"] for r in e.value.attempts)
 
 
 @pytest.mark.parametrize("pad", [280, 290, 295, 299])
@@ -406,68 +659,20 @@ def test_attempt_records_redact_before_cut(pad):
 
 
 # --------------------------------------------------------------------------
-# The agent loop: retries are inside one step
-# --------------------------------------------------------------------------
-
-
-def test_loop_retry_is_not_a_step_and_not_in_the_conversation():
-    replies = native(GOOD_SCRIPT)
-    t = Transport([(503, b""), replies[0], TransientConnectionError("connect_timeout"), *replies[1:]])
-    a, clock = make_adapter(t)
-    it = item()
-    tools = ItemTools(it, _live(it))
-    res = run_agent(agent_task(it), tools, a)
-    assert res.final_fields is not None and res.timeout is False
-    assert res.steps == len(GOOD_SCRIPT) == 5 and len(t.calls) == 7 and clock.sleeps == [2, 2]
-    retries = [e for e in res.events if e["kind"] == "adapter_retry"]
-    assert [(e["step"], e["attempt"], e["status"], e["outcome"]) for e in retries] == [
-        (1, 1, 503, "retry"),
-        (2, 1, None, "retry"),
-    ]
-    # The retried attempt of each step sent the same bytes as the failed one.
-    assert t.bodies[0] == t.bodies[1] and t.bodies[2] == t.bodies[3]
-    # Failed attempts added nothing: step 2 sees system, user, one assistant tool call, one tool result.
-    sent = json.loads(t.bodies[3])["messages"]
-    assert [m["role"] for m in sent] == ["system", "user", "assistant", "tool"]
-
-
-def test_loop_wall_clock_stop_is_a_timeout_not_an_error():
-    clock = Clock()
-    t = Transport([(503, b""), (503, b"")], clock=clock, cost=60)
-    a, _ = make_adapter(t, clock)
-    it = item()
-    res = run_agent(agent_task(it), ItemTools(it, _live(it)), a)
-    assert res.timeout is True and res.final_fields is None and res.steps == 0
-    assert [e["outcome"] for e in res.events if e["kind"] == "adapter_retry"] == ["retry", "timeout"]
-
-
-def test_loop_exhaustion_raises_adapter_error():
-    t = Transport([(429, b"")] * 4)
-    a, _ = make_adapter(t)
-    it = item()
-    with pytest.raises(AdapterError):
-        run_agent(agent_task(it), ItemTools(it, _live(it)), a)
-    assert len(t.calls) == 4
-
-
-def _live(it):
-    from tool_agent_eval.runner import LiveSnapshots
-
-    from agent_fakes import ok_prefetch
-
-    return LiveSnapshots([tuple(ok_prefetch(it["id"], u)) for u in it["source_urls"]])
-
-
-# --------------------------------------------------------------------------
 # Through the runner
 # --------------------------------------------------------------------------
 
 
 def _run(tmp_path, suite, transport, clock=None):
     clock = clock or Clock()
+    adapters = []
 
     def make(model, env):
-        return OpenAIChatAdapter(model, env[API_KEY_ENV], transport=transport, clock=clock, sleep=clock.sleep)
+        a = OpenAIChatAdapter(
+            model, env[API_KEY_ENV], transport=transport, clock=clock, sleep=clock.sleep, now=clock.now
+        )
+        adapters.append(a)
+        return a
 
     out, err = io.StringIO(), io.StringIO()
     rc = runner.main(
@@ -476,11 +681,13 @@ def _run(tmp_path, suite, transport, clock=None):
         adapter_factory=make,
         prefetch_fn=FakePrefetch(),
         runs_dir=tmp_path / "runs",
+        clock=clock,  # the agent's counted clock and the adapter share the fake clock
         out=out,
         err=err,
     )
     runs = [d for d in (tmp_path / "runs").iterdir() if d.is_dir()] if (tmp_path / "runs").exists() else []
     report = json.loads((runs[0] / "report.json").read_text()) if runs else None
+    _run.adapters = adapters
     return rc, report, out.getvalue(), err.getvalue()
 
 
@@ -488,7 +695,25 @@ def _all_run_text(tmp_path):
     return "".join(p.read_text(errors="replace") for p in (tmp_path / "runs").rglob("*") if p.is_file())
 
 
-def test_runner_records_retries_in_the_item_report(tmp_path):
+def _attempt_lines(err):
+    return [line for line in err.splitlines() if line.startswith("runner error: item ") and " attempt " in line]
+
+
+def _summary_line(err):
+    (line,) = [ln for ln in err.splitlines() if ln.startswith("runner error: item ") and " overload wait " in ln]
+    return line
+
+
+def _with_previous_latest(tmp_path):
+    (tmp_path / "runs").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "runs" / "LATEST").write_text("previous-run-id\n")
+
+
+def _latest(tmp_path):
+    return (tmp_path / "runs" / "LATEST").read_text()
+
+
+def test_runner_records_every_attempt_in_the_item_report(tmp_path):
     replies = native(GOOD_SCRIPT)
     leak = {"error": {"message": f"servers are currently overloaded; Bearer {KEY} key={KEY}"}}
     t = Transport([(200, leak), (502, b""), replies[0], *replies[1:]])
@@ -496,12 +721,19 @@ def test_runner_records_retries_in_the_item_report(tmp_path):
     assert rc == 0, err
     (it,) = report["items"]
     assert it["pass"] is True and report["complete"] is True
+    common = {"step": 1, "duration_s": 0.0}
     assert it["adapter_retries"] == [
-        {"step": 1, "attempt": 1, "status": 200, "error": "HTTP 200 error object: servers are currently overloaded; "
-         "Bearer [REDACTED] key=[REDACTED]", "outcome": "retry", "backoff_s": 2},
-        {"step": 1, "attempt": 2, "status": 502, "error": "HTTP 502", "outcome": "retry", "backoff_s": 5},
+        {**common, "attempt": 1, "status": 200, "error": "HTTP 200 error object: servers are currently "
+         "overloaded; Bearer [REDACTED] key=[REDACTED]", "outcome": "retry", "backoff_s": 2,
+         "timestamp": stamp(500), "item_wait_s": 2.0, "step_wait_s": 2.0, "run_wait_s": 2.0},
+        {**common, "attempt": 2, "status": 502, "error": "HTTP 502", "outcome": "retry", "backoff_s": 5,
+         "timestamp": stamp(502), "item_wait_s": 7.0, "step_wait_s": 7.0, "run_wait_s": 7.0},
+        {**common, "attempt": 3, "status": 200, "error": None, "outcome": "ok", "backoff_s": None,
+         "timestamp": stamp(507), "item_wait_s": 7.0, "step_wait_s": 7.0, "run_wait_s": 7.0},
     ]
     assert [c["step"] for c in it["tool_calls"]] == [1, 2, 3, 4]
+    assert report["limits"]["adapter_retry_wait_step_s"] == 1800
+    assert report["limits"]["adapter_retry_wait_run_s"] == 14400
     assert KEY not in out + err + _all_run_text(tmp_path)
 
 
@@ -511,52 +743,124 @@ def test_runner_item_without_retries_has_empty_list(tmp_path):
     assert report["items"][0]["adapter_retries"] == []
 
 
-def test_runner_wall_clock_stop_is_item_no_answer_and_run_continues(tmp_path):
+def test_runner_long_overload_is_not_an_item_timeout(tmp_path):
     clock = Clock()
     replies = native(GOOD_SCRIPT)
-
-    def slow_503():
-        clock.t += 60
-        return 503, b""
-
-    t = Transport([slow_503, slow_503, *replies])
+    slow_503 = after(clock, 60, (503, b""))
+    t = Transport([slow_503, slow_503, slow_503, *replies, *replies])
     items = [item(id="a-first"), item(id="b-second")]
     rc, report, _, err = _run(tmp_path, write_suite(tmp_path, items), t, clock)
     assert rc == 0, err
     first, second = report["items"]
-    assert first["failure_type"] == "no_answer" and first["detail_code"] == "timeout"
-    assert [r["outcome"] for r in first["adapter_retries"]] == ["retry", "timeout"]
+    assert first["pass"] is True and first["signals"]["timeout"] is False
+    assert outcomes(first["adapter_retries"]) == ["retry", "retry", "retry", "ok"]
+    assert first["adapter_retries"][-1]["item_wait_s"] == 202.0  # 3 * 60 + 2 + 5 + 15
+    assert second["pass"] is True and second["adapter_retries"] == [] and report["complete"] is True
+
+
+def test_runner_late_success_is_item_no_answer_and_the_run_continues(tmp_path):
+    clock = Clock()
+    replies = native(GOOD_SCRIPT)
+    t = Transport([after(clock, 110, replies[0]), after(clock, 20, replies[1]), *replies])
+    items = [item(id="a-first"), item(id="b-second")]
+    rc, report, _, err = _run(tmp_path, write_suite(tmp_path, items), t, clock)
+    assert rc == 0, err
+    first, second = report["items"]
+    assert (first["failure_type"], first["detail_code"]) == ("no_answer", "timeout")
+    assert first["final_fields"] is None and [c["step"] for c in first["tool_calls"]] == [1]  # step 2 discarded
     assert second["pass"] is True and report["complete"] is True
 
 
-def _attempt_lines(err):
-    return [line for line in err.splitlines() if line.startswith("runner error: item ")]
-
-
-def test_runner_retries_exhausted_mid_official_run_exits_3(tmp_path):
+def test_runner_late_read_timeout_is_item_no_answer_and_the_run_continues(tmp_path):
+    clock = Clock()
     replies = native(GOOD_SCRIPT)
-    down = [(s, {"error": {"message": f"down {KEY} " + "x" * 290 + KEY}}) for s in (503, 502, 429, 500)]
-    t = Transport([*replies, *down])
-    suite = write_frozen_suite(tmp_path, frozen_items())
-    rc, report, out, err = _run(tmp_path, suite, t)
-    assert rc == 3 and "runner error" in err and "after 4 attempts" in err
+    t = Transport([after(clock, 110, replies[0]), after(clock, 20, TimeoutError("timed out")), *replies])
+    items = [item(id="a-first"), item(id="b-second")]
+    rc, report, _, err = _run(tmp_path, write_suite(tmp_path, items), t, clock)
+    assert rc == 0, err
+    first, second = report["items"]
+    assert (first["failure_type"], first["detail_code"]) == ("no_answer", "timeout")
+    assert outcomes(first["adapter_retries"]) == ["read_timeout"]
+    assert second["pass"] is True
+
+
+def test_runner_early_read_timeout_mid_official_run_exits_3(tmp_path):
+    _with_previous_latest(tmp_path)
+    clock = Clock()
+    replies = native(GOOD_SCRIPT)
+    t = Transport([*replies, after(clock, 5, TimeoutError("timed out")), text_resp("never")])
+    rc, report, _, err = _run(tmp_path, write_frozen_suite(tmp_path, frozen_items()), t, clock)
+    assert rc == 3 and "timed out" in err
+    assert report["complete"] is False and report["official"] is False
+    assert [i["id"] for i in report["items"]] == ["item-00"]
+    assert _latest(tmp_path) == "previous-run-id\n"
+    assert [ln.split(" error ")[0] for ln in _attempt_lines(err)] == ["runner error: item item-01 attempt 1 status null"]
+
+
+def test_runner_step_cap_mid_official_run_exits_3(tmp_path):
+    _with_previous_latest(tmp_path)
+    replies = native(GOOD_SCRIPT)
+    down = [(s, {"error": {"message": f"down {KEY} " + "x" * 290 + KEY}}) for s in (503, 502, 429, 500)] * 3
+    t = Transport([*replies, *down, text_resp("never")])
+    clock = Clock()
+    rc, report, out, err = _run(tmp_path, write_frozen_suite(tmp_path, frozen_items()), t, clock)
+    assert rc == 3 and "runner error" in err and "adapter_retry_wait_step_s" in err
+    # No 12th backoff and no 13th attempt.
+    assert len(t.calls) == len(replies) + 12 and clock.sleeps == ELEVEN_BACKOFFS
     assert report["complete"] is False and report["official"] is False
     assert [i["id"] for i in report["items"]] == ["item-00"]  # the finished item is still reported
-    assert not (tmp_path / "runs" / "LATEST").exists()
+    assert _latest(tmp_path) == "previous-run-id\n"  # runs/LATEST not updated
     # The aborted item has no report entry; every attempt of its failing step is in the error output.
     lines = _attempt_lines(err)
     assert [ln.split(" error ")[0] for ln in lines] == [
-        "runner error: item item-01 attempt 1 status 503",
-        "runner error: item item-01 attempt 2 status 502",
-        "runner error: item item-01 attempt 3 status 429",
-        "runner error: item item-01 attempt 4 status 500",
+        f"runner error: item item-01 attempt {n} status {s}" for n, s in enumerate([503, 502, 429, 500] * 3, 1)
     ]
     assert all('error "HTTP ' in ln and "[REDACTED]" in ln for ln in lines)
+    assert lines[0].endswith(
+        f'outcome "retry" backoff_s 2 timestamp "{stamp(500)}" duration_s 0.0 '
+        "item_wait_s 2.0 step_wait_s 2.0 run_wait_s 2.0"
+    )
+    assert lines[-1].endswith(
+        f'outcome "cap_exceeded" backoff_s null timestamp "{stamp(2232)}" duration_s 0.0 '
+        "item_wait_s 1732.0 step_wait_s 1732.0 run_wait_s 1732.0"
+    )
+    assert _summary_line(err) == (
+        'runner error: item item-01 overload wait step_wait_s 1732.0 run_wait_s 1732.0 '
+        'cap "adapter_retry_wait_step_s" cap_s 1800'
+    )
     text = out + err + _all_run_text(tmp_path)
     assert KEY not in text and KEY[:12] not in text and KEY[:8] not in text
 
 
+def test_runner_run_cap_across_items_exits_3(tmp_path):
+    _with_previous_latest(tmp_path)
+    clock = Clock()
+    replies = native(GOOD_SCRIPT)
+    # Every item's first step: a 503 in flight for 1790 s (+2 s backoff), then the good script.
+    per_item = [after(clock, 1790, (503, b"")), *replies]
+    t = Transport(per_item * 8 + [after(clock, 1790, (503, b"")), text_resp("never")])
+    rc, report, out, err = _run(tmp_path, write_frozen_suite(tmp_path, frozen_items()), t, clock)
+    # 8 items * 1792 s = 14336 s; item 9's failure takes the run to 16126 s > 14400 s.
+    assert rc == 3 and "adapter_retry_wait_run_s" in err
+    assert [i["id"] for i in report["items"]] == [f"item-0{n}" for n in range(8)]
+    assert all(i["pass"] for i in report["items"])
+    assert report["items"][7]["adapter_retries"][0]["run_wait_s"] == 14336.0
+    assert report["items"][7]["adapter_retries"][0]["item_wait_s"] == 1792.0
+    assert report["complete"] is False and report["official"] is False
+    assert _latest(tmp_path) == "previous-run-id\n"
+    assert len(t.calls) == len(per_item) * 8 + 1
+    (line,) = _attempt_lines(err)
+    assert line.startswith("runner error: item item-08 attempt 1 status 503")
+    assert 'outcome "cap_exceeded"' in line and "step_wait_s 1790.0 run_wait_s 16126.0" in line
+    assert _summary_line(err) == (
+        'runner error: item item-08 overload wait step_wait_s 1790.0 run_wait_s 16126.0 '
+        'cap "adapter_retry_wait_run_s" cap_s 14400'
+    )
+    assert _run.adapters[0].run_wait_s == 16126.0
+
+
 def test_runner_retryable_then_non_retryable_mid_run_exits_3_with_every_attempt(tmp_path):
+    _with_previous_latest(tmp_path)
     replies = native(GOOD_SCRIPT)
     t = Transport([
         *replies,
@@ -571,30 +875,53 @@ def test_runner_retryable_then_non_retryable_mid_run_exits_3_with_every_attempt(
     assert len(t.calls) == len(replies) + 2
     assert [i["id"] for i in report["items"]] == ["item-00"]
     assert report["complete"] is False and report["official"] is False
-    assert not (tmp_path / "runs" / "LATEST").exists()
+    assert _latest(tmp_path) == "previous-run-id\n"
     # The earlier 502 is recorded too, not only the final 401.
     assert _attempt_lines(err) == [
-        'runner error: item item-01 attempt 1 status 502 error "HTTP 502: bad gateway Bearer [REDACTED]"',
+        'runner error: item item-01 attempt 1 status 502 error "HTTP 502: bad gateway Bearer [REDACTED]" '
+        f'outcome "retry" backoff_s 2 timestamp "{stamp(500)}" duration_s 0.0 '
+        "item_wait_s 2.0 step_wait_s 2.0 run_wait_s 2.0",
         'runner error: item item-01 attempt 2 status 401 '
-        'error "chat completions request failed: HTTP 401: Incorrect API key provided: [REDACTED]"',
+        'error "chat completions request failed: HTTP 401: Incorrect API key provided: [REDACTED]" '
+        f'outcome "error" backoff_s null timestamp "{stamp(502)}" duration_s 0.0 '
+        "item_wait_s 2.0 step_wait_s 2.0 run_wait_s 2.0",
     ]
+    assert _summary_line(err) == (
+        "runner error: item item-01 overload wait step_wait_s 2.0 run_wait_s 2.0 cap null"
+    )
     text = out + err + _all_run_text(tmp_path)
     assert KEY not in text and KEY[:12] not in text and KEY[:8] not in text
 
 
-def test_runner_non_retryable_mid_run_exits_3_without_retry(tmp_path):
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
+def test_runner_other_4xx_mid_run_exits_3_without_retry(tmp_path, status):
     replies = native(GOOD_SCRIPT)
-    t = Transport([*replies, (404, {"error": {"message": "model not found"}}), text_resp("never")])
+    t = Transport([*replies, (status, {"error": {"message": "nope"}}), text_resp("never")])
     suite = write_frozen_suite(tmp_path, frozen_items())
     clock = Clock()
     rc, report, _, err = _run(tmp_path, suite, t, clock)
-    assert rc == 3 and "HTTP 404" in err and clock.sleeps == []
-    assert _attempt_lines(err) == [
-        'runner error: item item-01 attempt 1 status 404 error "chat completions request failed: HTTP 404: model not found"'
+    assert rc == 3 and f"HTTP {status}" in err and clock.sleeps == []
+    assert [ln.split(" outcome ")[0] for ln in _attempt_lines(err)] == [
+        f'runner error: item item-01 attempt 1 status {status} error "chat completions request failed: '
+        f'HTTP {status}: nope"'
     ]
     assert len(t.calls) == len(replies) + 1
     assert report["complete"] is False and report["official"] is False
     assert not (tmp_path / "runs" / "LATEST").exists()
+
+
+def test_runner_missing_key_creates_no_run_directory(tmp_path):
+    out, err = io.StringIO(), io.StringIO()
+    rc = runner.main(
+        ["--suite", str(write_frozen_suite(tmp_path, frozen_items()))],
+        environ={MODEL_ENV: MODEL},
+        prefetch_fn=FakePrefetch(),
+        runs_dir=tmp_path / "runs",
+        out=out,
+        err=err,
+    )
+    assert rc == 3 and API_KEY_ENV in err.getvalue()
+    assert not (tmp_path / "runs").exists()
 
 
 # --------------------------------------------------------------------------
@@ -690,3 +1017,12 @@ def test_urllib_connection_refused_is_not_transient(monkeypatch, no_proxy):
     with pytest.raises(urllib.error.URLError) as e:
         urllib_transport("http://chat.example.invalid/v1", {}, b"{}", 5)
     assert not isinstance(e.value, TransientConnectionError)
+
+
+def test_urllib_read_timeout_through_the_adapter_is_not_retried(monkeypatch, no_proxy):
+    _connect_with(monkeypatch, _FakeSock(TimeoutError("timed out")))
+    clock = Clock()
+    a = OpenAIChatAdapter(MODEL, KEY, "http://chat.example.invalid/v1", clock=clock, sleep=clock.sleep, now=clock.now)
+    with pytest.raises(AdapterReadTimeout):
+        call(a)
+    assert clock.sleeps == [] and outcomes(call.records) == ["read_timeout"]

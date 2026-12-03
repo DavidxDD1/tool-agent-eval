@@ -27,6 +27,9 @@ LIMITS = {
     "fetch_timeout_s": 20,
     "max_body_bytes": 2_000_000,
     "model_text_chars": MODEL_TEXT_CHARS,
+    # Cumulative overload-wait caps of the production adapter (§4, §5.2).
+    "adapter_retry_wait_step_s": 1800,
+    "adapter_retry_wait_run_s": 14400,
 }
 
 # §4 error table. Only these fetch_url errors are environment failures.
