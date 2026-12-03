@@ -89,6 +89,8 @@ def test_limits_match_requirements_table():
         "fetch_timeout_s": 20,
         "max_body_bytes": 2000000,
         "model_text_chars": 32000,
+        "adapter_retry_wait_step_s": 1800,
+        "adapter_retry_wait_run_s": 14400,
     }
 
 

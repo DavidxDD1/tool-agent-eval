@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 
 import pytest
 
@@ -145,21 +146,21 @@ def test_wall_clock_timeout_ends_item():
     assert (g.failure_type, g.detail_code) == ("no_answer", "timeout")
 
 
-def test_hanging_adapter_is_cut_off_by_real_wall_clock():
-    release = threading.Event()
+def test_in_flight_adapter_call_is_not_cut_off_at_the_deadline():
+    """§5.2 M1: the loop waits for an in-flight call, then discards a late reply."""
+    returned = threading.Event()
 
-    class Hanging:
-        model = "hang"
+    class Slow:
+        model = "slow"
 
         def complete(self, messages):
-            release.wait(5)
+            time.sleep(0.3)  # real time, well past the 0.05 s item clock
+            returned.set()
             return json.dumps(GOOD_SCRIPT[4])
 
     it = item()
-    try:
-        res = run_agent(agent_task(it), _tools(it), Hanging(), item_timeout_s=0.2)
-    finally:
-        release.set()
+    res = run_agent(agent_task(it), _tools(it), Slow(), item_timeout_s=0.05)
+    assert returned.is_set()  # run_agent did not return before the call did
     assert res.timeout and res.steps == 0 and res.final_fields is None
 
 

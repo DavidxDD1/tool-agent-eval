@@ -15,16 +15,32 @@ adapter error (runner exit code 3); the parameter is never dropped to retry.
 Transient failures of one request are retried (REQUIREMENTS §5.2): HTTP 429,
 500, 502, 503 and 504; a connection timeout or connection reset; and a 2xx
 whose body is an error object saying the server or upstream is overloaded.
-After the first failure at most 3 more attempts follow, after fixed backoffs
-of 2, 5 and 15 seconds (``Retry-After`` is not used). Every attempt sends the
-same request bytes. Nothing else is retried: other 4xx, other 5xx, a read
-timeout and other 2xx error objects fail at once. Retries stay inside the
-item's ``item_timeout_s`` wall clock; when the next backoff would reach its
-end, the adapter raises :class:`~tool_agent_eval.agent.AdapterTimeout` and the
-item is a timeout, not a runner error. Retries exhausted is an adapter error.
+Every attempt sends the same request bytes (temperature 0 included). Nothing
+else is retried: other 4xx, other 5xx, a read timeout and other 2xx error
+objects fail at once.
+
+After a retryable failure the adapter waits a fixed backoff: 2, 5, 15, 30, 60
+and 120 seconds, then 300 seconds every time after that (``Retry-After`` is
+never read). There is no cap on the number of attempts. Instead, overload
+wait (the wall clock of each failed retryable attempt, from sending to its
+return, plus the backoff after it) has two cumulative caps from ``LIMITS``:
+``adapter_retry_wait_step_s`` for one step (one :meth:`complete_step` call
+with all its retries) and ``adapter_retry_wait_run_s`` for the whole run (this
+adapter instance, i.e. every item and step of the process). After a failed
+attempt returns its time is added; if either total is then strictly greater
+than its cap, or would be after the next backoff, the adapter neither waits
+nor tries again and raises :class:`~tool_agent_eval.agent.OverloadCapExceeded`
+(runner exit code 3). Equal to a cap is still allowed.
+
+Overload wait does not count toward the item's ``item_timeout_s``: the agent
+loop subtracts the ``step_wait_s`` this adapter reports. The adapter itself
+knows nothing of the item's clock and never cuts an attempt short for it;
+each attempt has the same fixed transport timeout. A timeout after the
+connection is up raises :class:`~tool_agent_eval.agent.AdapterReadTimeout`
+and the loop decides whether that is an item timeout or a runner error.
 An :class:`~tool_agent_eval.agent.AdapterError` raised after the adapter made
-requests carries the step's per-attempt record (``attempts``: attempt, status,
-redacted-then-cut error), earlier retryable failures included.
+requests carries the step's per-attempt records (``attempts``), earlier
+retryable failures included, and the step and run totals.
 
 The loop's contract stays "message list in, one text out". Inside, this
 adapter maps between the loop's §5.2 messages and native function calling:
@@ -49,17 +65,29 @@ import re
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlsplit
 
-from .agent import TEMPERATURE, AdapterError, AdapterTimeout, ConfigError, Message, parse_reply
+from .agent import (
+    TEMPERATURE,
+    AdapterError,
+    AdapterReadTimeout,
+    ConfigError,
+    Message,
+    OverloadCapExceeded,
+    parse_reply,
+)
 from .tools import LIMITS, TOOL_NAMES
 
 API_KEY_ENV = "OPENAI_API_KEY"
 BASE_URL_ENV = "OPENAI_BASE_URL"
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 COMPLETIONS_PATH = "/chat/completions"
-REQUEST_TIMEOUT_S = LIMITS["item_timeout_s"]
+# Socket timeout of every attempt (connect, and each wait for response bytes).
+# Fixed: never the time left on the item's clock, so an attempt in flight is
+# not cut off at the item's counted deadline (§5.2).
+REQUEST_TIMEOUT_S = 120
 _ERROR_DETAIL_CHARS = 300
 # Sent on every request. Without it the official urllib transport sends
 # urllib's default "Python-urllib/3.x", which some reverse proxies in front of
@@ -72,14 +100,27 @@ USER_AGENT = (
 
 # Transient failures (REQUIREMENTS §5.2). Anything not listed is not retried.
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
-# Waits before retry 1, 2 and 3. Fixed: Retry-After is ignored.
-RETRY_BACKOFF_S = (2, 5, 15)
+# Waits after failure 1..6; every later failure waits RETRY_BACKOFF_TAIL_S.
+# Fixed: Retry-After is ignored.
+RETRY_BACKOFF_S = (2, 5, 15, 30, 60, 120)
+RETRY_BACKOFF_TAIL_S = 300
+STEP_WAIT_CAP = "adapter_retry_wait_step_s"
+RUN_WAIT_CAP = "adapter_retry_wait_run_s"
 _OVERLOADED = re.compile(r"(?i)overload|过载")
 
 # (url, headers, body, timeout_s) -> (http status, response body).
 # A transport raises TransientConnectionError for a connection timeout or a
 # connection reset; anything else it raises is not retried.
 Transport = Callable[[str, Mapping[str, str], bytes, float], tuple[int, bytes]]
+
+
+def backoff_s(failure: int) -> int:
+    """The wait after the ``failure``-th failed attempt of a step (1-based)."""
+    return RETRY_BACKOFF_S[failure - 1] if failure <= len(RETRY_BACKOFF_S) else RETRY_BACKOFF_TAIL_S
+
+
+def _utc_ms(now: datetime) -> str:
+    return now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
 class TransientConnectionError(OSError):
@@ -356,7 +397,11 @@ def completions_url(base_url: str) -> str:
 
 
 class OpenAIChatAdapter:
-    """Chat Completions adapter. ``complete(messages) -> str``; temperature 0."""
+    """Chat Completions adapter. ``complete(messages) -> str``; temperature 0.
+
+    ``run_wait_s`` is the run's cumulative overload wait: one adapter
+    instance serves one run, so it carries across items and steps.
+    """
 
     temperature = TEMPERATURE
 
@@ -370,14 +415,21 @@ class OpenAIChatAdapter:
         timeout_s: float = REQUEST_TIMEOUT_S,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        step_wait_cap_s: float = LIMITS[STEP_WAIT_CAP],
+        run_wait_cap_s: float = LIMITS[RUN_WAIT_CAP],
     ):
         self.model = model
         self.url = completions_url(base_url)
         self.timeout_s = timeout_s
+        self.step_wait_cap_s = step_wait_cap_s
+        self.run_wait_cap_s = run_wait_cap_s
+        self.run_wait_s = 0.0
         self._api_key = api_key
         self._transport = transport
         self._clock = clock
         self._sleep = sleep
+        self._now = now
 
     def __repr__(self) -> str:
         return f"OpenAIChatAdapter(model={self.model!r}, url={self.url!r})"
@@ -394,41 +446,44 @@ class OpenAIChatAdapter:
         return body
 
     def complete(self, messages: Sequence[Message]) -> str:
-        """One reply; retries are bounded by ``timeout_s`` from now."""
-        return self.complete_within(messages, self.timeout_s, lambda record: None)
+        """One reply, with transient failures retried (see :meth:`complete_step`)."""
+        return self.complete_step(messages, lambda record: None)
 
-    def complete_within(
-        self,
-        messages: Sequence[Message],
-        budget_s: float,
-        on_retry: Callable[[dict[str, Any]], None],
-    ) -> str:
-        """One reply, with transient failures retried inside ``budget_s``
-        seconds (the time left on the item's wall clock).
+    def complete_step(self, messages: Sequence[Message], on_attempt: Callable[[dict[str, Any]], None]) -> str:
+        """One reply for one step, with transient failures retried under the
+        backoff sequence and the two overload-wait caps.
 
-        ``on_retry`` gets one record per failed, retryable attempt:
-        ``attempt`` (1-based), ``status`` (HTTP status or ``None``), ``error``
-        (redacted, then cut like other error details), ``outcome`` (``retry``,
-        ``timeout`` or ``exhausted``) and ``backoff_s``. Raises
-        :class:`AdapterTimeout` when the budget leaves no room for another
-        attempt, :class:`AdapterError` for anything else that fails. That
-        error's ``attempts`` lists every attempt of this call (``attempt``,
-        ``status``, ``error`` redacted, then cut), so a run that stops on it
-        still has the record of each retry.
+        ``on_attempt`` gets one record per attempt, except a lone successful
+        first attempt (see :class:`~tool_agent_eval.agent.RetryingChatAdapter`
+        for the keys). Raises :class:`OverloadCapExceeded` when a cap stops
+        the retries, :class:`AdapterReadTimeout` for a read timeout, and
+        :class:`AdapterError` for anything else that fails. Each carries every
+        attempt of this step in ``attempts``, plus ``step_wait_s`` and
+        ``run_wait_s``.
         """
         try:
-            return self._complete(messages, budget_s, on_retry)
-        except AdapterTimeout:
-            raise
+            return self._complete(messages, on_attempt)
         except AdapterError as e:
-            raise AdapterError(redact(str(e), self._api_key), attempts=e.attempts) from None
+            cls = next((c for c in (OverloadCapExceeded, AdapterReadTimeout) if isinstance(e, c)), AdapterError)
+            raise cls(
+                redact(str(e), self._api_key),
+                attempts=e.attempts,
+                step_wait_s=e.step_wait_s,
+                run_wait_s=e.run_wait_s,
+                cap=e.cap,
+            ) from None
         except Exception as e:  # anything else: report the type and redacted text only
             raise AdapterError(redact(f"chat completions request failed: {e!r}", self._api_key)) from None
 
-    def _complete(
-        self, messages: Sequence[Message], budget_s: float, on_retry: Callable[[dict[str, Any]], None]
-    ) -> str:
-        deadline = self._clock() + budget_s
+    def _cap_hit(self, step_wait: float, run_wait: float) -> str | None:
+        """The ``limits`` key of a cap the totals exceed (strictly), if any."""
+        if step_wait > self.step_wait_cap_s:
+            return STEP_WAIT_CAP
+        if run_wait > self.run_wait_cap_s:
+            return RUN_WAIT_CAP
+        return None
+
+    def _complete(self, messages: Sequence[Message], on_attempt: Callable[[dict[str, Any]], None]) -> str:
         # Built once: every attempt sends exactly these bytes (temperature 0 included).
         payload = json.dumps(self.request_body(messages), ensure_ascii=False).encode("utf-8")
         headers = {
@@ -439,65 +494,100 @@ class OpenAIChatAdapter:
         }
         transport = self._transport or default_transport
         attempts: list[dict[str, Any]] = []  # every attempt so far; carried by the AdapterError
+        step_wait = 0.0
         attempt = 0
+
+        def record(status: int | None, error: str | None, outcome: str, backoff: int | None,
+                   stamp: str, duration: float) -> dict[str, Any]:
+            rec = {
+                "attempt": attempt,
+                "status": status,
+                "error": None if error is None else _clip(redact(error, self._api_key)),
+                "outcome": outcome,
+                "backoff_s": backoff,
+                "timestamp": stamp,
+                "duration_s": round(duration, 6),
+                "step_wait_s": round(step_wait, 6),
+                "run_wait_s": round(self.run_wait_s, 6),
+            }
+            attempts.append(rec)
+            on_attempt(dict(rec))
+            return rec
+
+        def failed(cls: type[AdapterError], message: str, cap: str | None = None) -> AdapterError:
+            return cls(
+                redact(message, self._api_key),
+                attempts=attempts,
+                step_wait_s=round(step_wait, 6),
+                run_wait_s=round(self.run_wait_s, 6),
+                cap=cap,
+            )
+
         while True:
             attempt += 1
-            remaining = deadline - self._clock()
-            if remaining <= 0:
-                raise AdapterTimeout(f"item wall clock ran out before attempt {attempt}")
+            stamp = _utc_ms(self._now())
+            sent = self._clock()
             try:
-                return self._attempt(transport, headers, payload, min(self.timeout_s, remaining))
+                status, text = self._attempt(transport, headers, payload, self.timeout_s)
             except _Transient as t:
                 failure = t
             except _NotRetried as e:
+                record(e.status, str(e), "error", None, stamp, self._clock() - sent)
                 message = str(e) if attempt == 1 else f"{e} (attempt {attempt}, not retryable)"
-                raise self._failed(attempts, attempt, e.status, str(e), message) from None
+                raise failed(AdapterError, message) from None
             except TimeoutError as e:  # after connecting: never retried
-                if self._clock() >= deadline:
-                    raise AdapterTimeout(f"item wall clock ran out during attempt {attempt}") from None
-                message = f"chat completions request timed out (attempt {attempt}): {e!r}"
-                raise self._failed(attempts, attempt, None, message, message) from None
+                record(None, f"read timeout: {e!r}", "read_timeout", None, stamp, self._clock() - sent)
+                raise failed(
+                    AdapterReadTimeout, f"chat completions request timed out (attempt {attempt}): {e!r}"
+                ) from None
             except Exception as e:  # any other transport failure: not retried
                 message = f"chat completions request failed: {e!r}"
-                raise self._failed(attempts, attempt, None, message, message) from None
+                record(None, message, "error", None, stamp, self._clock() - sent)
+                raise failed(AdapterError, message) from None
+            else:
+                if attempt > 1:  # a lone first-attempt success is not a retry record
+                    record(status, None, "ok", None, stamp, self._clock() - sent)
+                return text
 
-            record = {"attempt": attempt, "status": failure.status, "error": failure.detail}
-            attempts.append(record)
-            retries_done = attempt - 1
-            if retries_done >= len(RETRY_BACKOFF_S):
-                on_retry({**record, "outcome": "exhausted", "backoff_s": None})
-                raise AdapterError(
-                    f"chat completions request failed after {attempt} attempts "
-                    f"({retries_done} retries exhausted): {failure.detail}",
-                    attempts=attempts,
-                )
-            backoff = RETRY_BACKOFF_S[retries_done]
-            if self._clock() + backoff >= deadline:
-                on_retry({**record, "outcome": "timeout", "backoff_s": None})
-                raise AdapterTimeout(
-                    f"item wall clock leaves no room for retry {retries_done + 1} "
-                    f"after a {backoff} s backoff; last failure: {failure.detail}"
-                )
-            on_retry({**record, "outcome": "retry", "backoff_s": backoff})
+            # A failed, retryable attempt: its whole duration is overload wait.
+            duration = self._clock() - sent
+            step_wait += duration
+            self.run_wait_s += duration
+            backoff = backoff_s(attempt)
+            cap = self._cap_hit(step_wait, self.run_wait_s)
+            why = "exceeds"
+            if cap is None:
+                cap = self._cap_hit(step_wait + backoff, self.run_wait_s + backoff)
+                why = f"would exceed with the next {backoff} s backoff"
+            if cap is not None:
+                record(failure.status, failure.detail, "cap_exceeded", None, stamp, duration)
+                limit = self.step_wait_cap_s if cap == STEP_WAIT_CAP else self.run_wait_cap_s
+                raise failed(
+                    OverloadCapExceeded,
+                    f"chat completions request failed after {attempt} attempts: overload wait {why} "
+                    f"{cap} ({limit:g} s) (step {step_wait:.3f} s, run {self.run_wait_s:.3f} s); "
+                    f"last failure: {failure.detail}",
+                    cap,
+                ) from None
+            waited_from = self._clock()
             self._sleep(backoff)
+            waited = self._clock() - waited_from
+            step_wait += waited
+            self.run_wait_s += waited
+            record(failure.status, failure.detail, "retry", backoff, stamp, duration)
 
-    def _failed(
-        self, attempts: list[dict[str, Any]], attempt: int, status: int | None, error: str, message: str
-    ) -> AdapterError:
-        """Record the attempt that failed without a retry and return the error
-        to raise, carrying every attempt of this call. Redact first, then cut."""
-        attempts.append({"attempt": attempt, "status": status, "error": _clip(redact(error, self._api_key))})
-        return AdapterError(redact(message, self._api_key), attempts=attempts)
-
-    def _attempt(self, transport: Transport, headers: Mapping[str, str], payload: bytes, timeout: float) -> str:
-        """One request. Raises :class:`_Transient` for a retryable failure and
-        :class:`_NotRetried` for a response that is not retried."""
+    def _attempt(
+        self, transport: Transport, headers: Mapping[str, str], payload: bytes, timeout: float
+    ) -> tuple[int, str]:
+        """One request: ``(status, reply text)``. Raises :class:`_Transient` for
+        a retryable failure and :class:`_NotRetried` for a response that is not
+        retried."""
         try:
             status, raw = transport(self.url, headers, payload, timeout)
         except TransientConnectionError as e:
             raise _Transient(None, _clip(redact(str(e), self._api_key))) from None
         try:
-            return self._reply(status, raw)
+            return status, self._reply(status, raw)
         except AdapterError as e:
             raise _NotRetried(status, str(e)) from None
 
