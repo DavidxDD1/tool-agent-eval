@@ -13,11 +13,21 @@ Every request carries ``temperature`` 0. An endpoint that rejects it is an
 adapter error (runner exit code 3); the parameter is never dropped to retry.
 
 Transient failures of one request are retried (REQUIREMENTS §5.2): HTTP 429,
-500, 502, 503 and 504; a connection timeout or connection reset; and a 2xx
-whose body is an error object saying the server or upstream is overloaded.
-Every attempt sends the same request bytes (temperature 0 included). Nothing
-else is retried: other 4xx, other 5xx, a read timeout and other 2xx error
-objects fail at once.
+500, 502, 503 and 504; a connection-class failure; and a 2xx whose body is an
+error object saying the server or upstream is overloaded. Every attempt sends
+the same request bytes (temperature 0 included). Nothing else is retried:
+other 4xx, other 5xx, a read timeout and other 2xx error objects fail at once.
+
+Connection-class failures are split by whether the request has finished being
+sent (see :func:`_transient`): a timeout while connecting (TCP, proxy tunnel,
+TLS handshake); a peer reset or abort at any stage, response body included;
+and a peer close or interrupt before the request was fully sent (TLS EOF or
+close_notify, a broken pipe, a proxy that closes the tunnel without a
+response). The official urllib transport tracks that boundary with a phase
+flag on its connection. A close after the request was sent (no response, or a
+truncated one), a refused connection, DNS failure, a deterministic TLS error
+and a proxy that refuses the tunnel are not retried. They share the one
+backoff sequence and the two overload-wait caps below with the HTTP failures.
 
 After a retryable failure the adapter waits a fixed backoff: 2, 5, 15, 30, 60
 and 120 seconds, then 300 seconds every time after that (``Retry-After`` is
@@ -59,14 +69,16 @@ The key never appears in a message, trace, report, error text or ``repr``.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import re
+import ssl
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from .agent import (
@@ -109,8 +121,8 @@ RUN_WAIT_CAP = "adapter_retry_wait_run_s"
 _OVERLOADED = re.compile(r"(?i)overload|过载")
 
 # (url, headers, body, timeout_s) -> (http status, response body).
-# A transport raises TransientConnectionError for a connection timeout or a
-# connection reset; anything else it raises is not retried.
+# A transport raises TransientConnectionError for a connection-class failure
+# (§5.2); anything else it raises is not retried.
 Transport = Callable[[str, Mapping[str, str], bytes, float], tuple[int, bytes]]
 
 
@@ -124,10 +136,13 @@ def _utc_ms(now: datetime) -> str:
 
 
 class TransientConnectionError(OSError):
-    """A connection timeout or connection reset: retried by the adapter.
+    """A connection-class failure (§5.2): retried by the adapter.
 
-    ``kind`` is ``"connect_timeout"`` or ``"connection_reset"``. A timeout
-    after the connection is up (waiting for or reading the response) is not
+    ``kind`` is ``"connect_timeout"`` (while connecting: TCP, proxy tunnel or
+    TLS handshake), ``"connection_reset"`` (a peer reset or abort, at any
+    stage) or ``"pre_send_close"`` (the peer closed or interrupted the
+    connection before the request was fully sent). A timeout after the
+    connection is up (sending, or waiting for or reading the response) is not
     one of these.
     """
 
@@ -303,26 +318,110 @@ def reply_text(message: Mapping[str, Any]) -> str:
 # --------------------------------------------------------------------------
 
 
-def _marking_connect(base: type[http.client.HTTPConnection]) -> type[http.client.HTTPConnection]:
-    """``base`` whose ``connect`` (TCP, proxy tunnel, TLS handshake) reports a
-    timeout or reset as :class:`TransientConnectionError`, so it can be told
-    apart from a timeout while waiting for the response."""
+# Phases of one urllib request on its connection. The §5.2 boundary is
+# whether the request has finished being sent: ``_SENT`` is set only after
+# the request line, headers and body were all written without error.
+_IDLE = "idle"  # nothing attempted yet
+_CONNECTING = "connecting"  # TCP connect, then the TLS handshake
+_TUNNELING = "tunneling"  # proxy CONNECT sent / its reply awaited
+_SENDING = "sending"  # connected; writing the request line, headers and body
+_SENT = "sent"  # request fully sent; waiting for or reading the response
+_PRE_SEND = frozenset({_CONNECTING, _TUNNELING, _SENDING})
+
+
+def _transient(e: BaseException, phase: str) -> TransientConnectionError | None:
+    """``e`` as a §5.2 connection-class failure in ``phase``, else ``None``.
+
+    1. A timeout while connecting (TCP, proxy tunnel, TLS handshake). Later
+       timeouts are read timeouts.
+    2. A peer reset or abort in any phase (``ConnectionResetError`` other than
+       ``RemoteDisconnected``, ``ConnectionAbortedError``).
+    3. Before the request was fully sent: a TLS EOF (``SSLEOFError``), a TLS
+       close (``SSLZeroReturnError``), a broken pipe, or a proxy closing the
+       tunnel without a response (``RemoteDisconnected`` while tunneling).
+
+    The type alone never decides 1 and 3: the same exception after the
+    request was sent (e.g. ``RemoteDisconnected``, ``SSLEOFError``) is not
+    retried. Anything else, a refused tunnel (``OSError("Tunnel connection
+    failed: ...")``), certificate and other TLS errors and ``IncompleteRead``
+    included, is not one either.
+    """
+    if isinstance(e, TransientConnectionError):
+        return e
+    kind = None
+    if isinstance(e, TimeoutError):
+        if phase in (_CONNECTING, _TUNNELING):
+            kind = "connect_timeout"
+    elif isinstance(e, http.client.RemoteDisconnected):
+        if phase == _TUNNELING:
+            kind = "pre_send_close"
+    elif isinstance(e, (ConnectionResetError, ConnectionAbortedError)):
+        kind = "connection_reset"
+    elif isinstance(e, (ssl.SSLEOFError, ssl.SSLZeroReturnError, BrokenPipeError)):
+        if phase in _PRE_SEND:
+            kind = "pre_send_close"
+    return None if kind is None else TransientConnectionError(kind, repr(e))
+
+
+@contextlib.contextmanager
+def _marking(phase: Callable[[], str]) -> Iterator[None]:
+    """Re-raise a connection-class failure as :class:`TransientConnectionError`,
+    classified by the phase current when it was raised; anything else as is."""
+    try:
+        yield
+    except Exception as e:
+        t = _transient(e, phase())
+        if t is None or t is e:
+            raise
+        raise t from e
+
+
+class _MarkingResponse(http.client.HTTPResponse):
+    """A response whose body read marks a reset or abort. A response only
+    exists once the request was sent, so its phase is always ``_SENT``."""
+
+    def read(self, amt: int | None = None) -> bytes:
+        with _marking(lambda: _SENT):
+            return super().read(amt)
+
+
+def _marking_connection(base: type[http.client.HTTPConnection]) -> type[http.client.HTTPConnection]:
+    """``base`` that tracks the phase of its request in ``phase`` and reports
+    connection-class failures as :class:`TransientConnectionError`."""
 
     class Conn(base):  # type: ignore[valid-type, misc]
-        def connect(self) -> None:
-            try:
-                super().connect()
-            except TimeoutError as e:
-                raise TransientConnectionError("connect_timeout", repr(e)) from e
-            except ConnectionResetError as e:
-                raise TransientConnectionError("connection_reset", repr(e)) from e
+        response_class = _MarkingResponse
+        phase = _IDLE
 
-    Conn.__name__ = Conn.__qualname__ = f"ConnectMarking{base.__name__}"
+        def connect(self) -> None:
+            # TCP, then the proxy tunnel (see _tunnel), then the TLS handshake.
+            self.phase = _CONNECTING
+            with _marking(lambda: self.phase):
+                super().connect()
+            self.phase = _SENDING
+
+        def _tunnel(self) -> None:
+            self.phase = _TUNNELING
+            super()._tunnel()  # type: ignore[misc]
+            self.phase = _CONNECTING
+
+        def request(self, *args: Any, **kwargs: Any) -> None:
+            # Connects on the first send (auto_open) unless already connected.
+            self.phase = _SENDING if self.sock is not None else _IDLE
+            with _marking(lambda: self.phase):
+                super().request(*args, **kwargs)
+            self.phase = _SENT  # request line, headers and body all written
+
+        def getresponse(self) -> http.client.HTTPResponse:
+            with _marking(lambda: self.phase):
+                return super().getresponse()
+
+    Conn.__name__ = Conn.__qualname__ = f"PhaseMarking{base.__name__}"
     return Conn
 
 
-_HTTPConnection = _marking_connect(http.client.HTTPConnection)
-_HTTPSConnection = _marking_connect(http.client.HTTPSConnection)
+_HTTPConnection = _marking_connection(http.client.HTTPConnection)
+_HTTPSConnection = _marking_connection(http.client.HTTPSConnection)
 
 
 class _HTTPHandler(urllib.request.HTTPHandler):
@@ -337,17 +436,19 @@ class _HTTPSHandler(urllib.request.HTTPSHandler):
 
 def _open(req: urllib.request.Request, timeout: float) -> Any:
     """``urlopen`` with the default handlers (proxies from the environment
-    included), except that connect failures are marked."""
+    included), except that connections mark connection-class failures."""
     return urllib.request.build_opener(_HTTPHandler, _HTTPSHandler).open(req, timeout=timeout)
 
 
 def urllib_transport(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
     """POST ``body``; an HTTP error status is returned, not raised.
 
-    Raises :class:`TransientConnectionError` for a connection timeout or a
-    connection reset (``http.client.RemoteDisconnected``, a close without any
-    response, is not counted as a reset). A timeout after connecting is raised
-    as :class:`TimeoutError`; other failures propagate unchanged.
+    Raises :class:`TransientConnectionError` for a §5.2 connection-class
+    failure (classified by the connection's phase, see :func:`_transient`),
+    including a reset while reading an error status's body. A timeout after
+    connecting is raised as :class:`TimeoutError`; other failures
+    (``RemoteDisconnected`` after sending, ``IncompleteRead``, a refused
+    connection or tunnel, DNS and TLS errors, ...) propagate unchanged.
     """
     req = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
     try:
@@ -359,19 +460,14 @@ def urllib_transport(url: str, headers: Mapping[str, str], body: bytes, timeout:
         finally:
             e.close()
     except urllib.error.URLError as e:
-        # urllib wraps failures before the response (connect, send) in URLError.
+        # urllib wraps failures before the response (connect, send) in URLError;
+        # the connection already marked the connection-class ones.
         reason = e.reason
         if isinstance(reason, TransientConnectionError):
             raise reason from None
-        if isinstance(reason, ConnectionResetError) and not isinstance(reason, http.client.RemoteDisconnected):
-            raise TransientConnectionError("connection_reset", repr(reason)) from None
         if isinstance(reason, TimeoutError):
             raise TimeoutError(f"timed out after connecting: {reason!r}") from None
         raise
-    except http.client.RemoteDisconnected:
-        raise
-    except ConnectionResetError as e:
-        raise TransientConnectionError("connection_reset", repr(e)) from None
 
 
 default_transport: Transport = urllib_transport
