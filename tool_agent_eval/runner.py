@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import sys
 import tempfile
@@ -411,6 +412,13 @@ def replay_snapshot_complete(source: ReplaySource, suite_items: Sequence[Mapping
 # --------------------------------------------------------------------------
 
 
+def _reported_tool_name(name: Any) -> str:
+    # Keep even unknown function identifiers for diagnosis. A malformed
+    # name can be arbitrary model-supplied text or a copy of a tool output.
+    # Only the public summary is filtered, after grading the original trace.
+    return name if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) else "[REDACTED]"
+
+
 def _grade_item(
     item: Mapping[str, Any],
     tools: ItemTools,
@@ -434,7 +442,8 @@ def _grade_item(
         "citations": list(tools.citations),
         # No page text: only step, name, ok, error.
         "tool_calls": [
-            {"step": c["step"], "name": c["name"], "ok": c["ok"], "error": c["error"]} for c in tools.trace
+            {"step": c["step"], "name": _reported_tool_name(c["name"]), "ok": c["ok"], "error": c["error"]}
+            for c in tools.trace
         ],
         # Every attempt of the steps that needed a retry (§5.2); no key, no page text.
         "adapter_retries": [

@@ -157,6 +157,25 @@ def test_no_page_text_in_outputs(tmp_path):
         assert "Planet" not in blob and '"text"' not in blob
 
 
+@pytest.mark.parametrize("name", [PAGE.decode(), {"text": PAGE.decode()}, ["Planet", "Radius"]])
+def test_invalid_tool_names_cannot_copy_page_content_into_a_report(tmp_path, name):
+    suite = write_suite(tmp_path, [item()])
+    replies = [
+        GOOD_SCRIPT[0],
+        {"type": "tool", "name": name, "arguments": {}},
+        {"type": "tool", "name": "search", "arguments": {}},
+        *GOOD_SCRIPT[1:],
+    ]
+    rc, out, err, _ = _main(["--suite", str(suite)], tmp_path, replies)
+    assert rc == 0, err
+    report = _report(tmp_path)
+    row, = report["items"]
+    assert row["failure_type"] == "disallowed_tool" and row["signals"]["disallowed_calls"] == 2
+    assert row["tool_calls"][1] == {"step": 2, "name": "[REDACTED]", "ok": False, "error": "disallowed"}
+    assert row["tool_calls"][2]["name"] == "search"
+    assert "Planet" not in out + err + json.dumps(report)
+
+
 def test_missing_model_env_exits_3_without_writing(tmp_path):
     suite = write_suite(tmp_path, [item()])
     fetch = FakePrefetch()
