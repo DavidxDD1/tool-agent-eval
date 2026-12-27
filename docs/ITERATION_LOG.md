@@ -68,19 +68,57 @@ python -m tool_agent_eval.runner --suite eval/frozen/v1.0.0.yaml --replay 202612
 
 回放的 `replay_of`、`snapshot_source_run_id` 和 `comparison.baseline_run_id` 均为 `20261227T151954Z-1.0.0-b6b7b223`。两份清单的 20 条记录逐条一致。逐条复核了基线正文哈希、字节数、模型读取的文本及两份报告中对应的哈希。`runs/LATEST` 从基线更新为回放运行编号。清单和快照仅保存在原运行目录。
 
+## 2026-12-27 — 抽取时拒绝从原文中截短的数值证据
+
+- entry_type: agent_change
+- suite: frozen-v1 1.0.0
+- suite_sha256: sha256:21bef0f6e9d027d9d17263890f572f1ec05d0ec3a52f7fdc5ac1a9bca8e94581
+- change: `11b02ac` 修复 `extract_fields` 的数值边界检查（需求 §4.2）。在原文中查找整段证据，要求目标数字的左右边界在同一次出现处都成立。上一轮的系统提示保持不变。
+- mode: replay
+- replay_of: 20261227T152515Z-1.0.0-98ee9713
+- before_run_id: 20261227T152515Z-1.0.0-98ee9713
+- before_success_rate: 1.0
+- before_passed: 20
+- after_run_id: 20261227T154749Z-1.0.0-9b1c2b33
+- after_success_rate: 1.0
+- after_passed: 20
+- after_total: 20
+- agent_delta_valid: true
+- invalid_reason:
+- newly_passed: []
+- newly_failed: []
+- taxonomy_delta: {"no_answer": 0, "tool_error": 0, "disallowed_tool": 0, "extraction_miss": 0, "calculation_error": 0, "missing_citation": 0, "wrong_answer": 0}
+- notes: 退出码 0，`official=true`、`complete=true`、`comparison.status=compared`。成功率和平均分均保持 1.0，20 题的最终字段与上轮完全一致。
+
+[修复前 JSON](../runs/20261227T152515Z-1.0.0-98ee9713/report.json) · [修复后 JSON](../runs/20261227T154749Z-1.0.0-9b1c2b33/report.json) · [修复后报告](../runs/20261227T154749Z-1.0.0-9b1c2b33/report.md)
+
+```console
+python -m tool_agent_eval.runner --suite eval/frozen/v1.0.0.yaml --replay 20261227T152515Z-1.0.0-98ee9713
+```
+
+**对照条件**　只追加一次回放。对照为上一轮提示改动后的 20/20 版本，`replay_of` 和 `comparison.baseline_run_id` 指向该轮。网页仍取自原始 live 基线，`snapshot_source_run_id` 为 `20261227T151954Z-1.0.0-b6b7b223`。三份清单的 20 条记录一致，17 份去重快照哈希和长度校验通过。模型、接口、温度、提示、运行上限、套件字节和评分器不变。`runs/LATEST` 已指向本轮。
+
+**修复与局限**　原文只有 `12340` 时，过去截取 `1234` 作为证据和数值会被接受，现返回 `evidence_rejected`。若原文另有完整的相同证据，仍可通过。数值边界按模型可见的规范化文本检查，保留原有证据内的分隔符处理。该检查不能判断取值是否来自正确的表格列。
+
+两轮均有 8 题遇到抽取证据被拒，次数由 12 增至 13。用到第 8 步才通过的题由 2 道增至 3 道。`nasa-venus-eq-diameter` 多一次拒绝，报告未记录失败调用的原始参数，无法确认触发原因。没有适配器重试。此次验证说明在这批快照上收紧检查后成功率持平，不能据此推断稳定性提高。
+
+**评分边界与独立复核**　按需求 §4.4 和 §5.3 保留 V1 规则。离线反例中，页面写有目录年份 2035、单价 47，题目要求两件总价。脚本只抽取并引用年份，计算 `90 + 4` 后提交 `94`。实际得到 `extracted_complete=false`、`citation_ok=true`、`pass=true`。规则按计算结果和有效引用次数判定，不保证每一步都依据正确的输入。该样例未进入评测集或官方成绩。
+
+逐份核对原始快照和三轮报告。基线的 35 条引用及两次回放各自的 36 条引用均能在对应来源中定位。两次回放各有 28 个直接回答字段与各自引文相符，8 个计算字段均可从所引输入按题意独立复算，报告的 `extracted_complete` 均为真。基线有 27 个直接回答字段及 8 个计算字段通过同样复核。报告没有保存原始算式，复算验证的是答案与所引输入一致。
+
 ## 验收
 
-2026-12-27（GMT+8）按《需求》第 10 节核验。开发集 live 运行 `20261227T151913Z-0.1.0-ba141e8c` 的 3 题均返回结构合法的 `final`，仅用于 M2。正式成绩只取下列两次官方运行。改动前后各运行一次 `python -m pytest`，各 865 项通过。
+2026-12-27（GMT+8）按《需求》第 10 节核验。开发集 live 运行 `20261227T151913Z-0.1.0-ba141e8c` 的 3 题均返回结构合法的 `final`，仅用于 M2。正式成绩取自上列三次官方运行。首次提示改动前后各有 865 项离线测试通过。数值边界修复前，19 个针对性用例中 12 个失败，修复后 19 个全部通过，完整 `python -m pytest` 通过 883 项。
 
 | 条目 | 结论与可复查证据 |
 | --- | --- |
-| 1. 四工具、表格和文本一致性 | `test_exactly_four_tools`、`test_html_table_cells_are_separated`、`test_live_and_replay_give_identical_text`、`test_replay_gives_model_the_same_fetch_result_as_live` |
+| 1. 四工具、表格和文本一致性 | `test_exactly_four_tools`、`test_html_table_cells_are_separated`、`test_live_and_replay_give_identical_text`、`test_replay_gives_model_the_same_fetch_result_as_live`、`test_extract_numeric_cannot_truncate_longer_digit_run`、`test_extract_numeric_checks_source_boundaries` |
 | 2. 冻结集加载与题干检查 | 20 题。见 `test_repo_frozen_v1_matches_pinned_bytes`、`test_leak_in_question`、`test_leak_in_description`、`test_leak_after_nfkc` |
 | 3. 模型输入不泄露答案、不按题号分支 | `test_no_gold_value_in_system_prompt_or_user_message`、`test_system_prompt_has_no_item_ids_or_branching`、`test_user_message_has_only_visible_keys` |
 | 4. 官方命令和两份报告 | [首次运行 JSON](../runs/20261227T151954Z-1.0.0-b6b7b223/report.json) 与 [Markdown](../runs/20261227T151954Z-1.0.0-b6b7b223/report.md) 均有成功率、七类失败和首次运行对比，状态为 `no_previous_run` |
 | 5. 离线评分器 | `test_case_matches_hand_result`、`test_cases_cover_pass_all_failure_types_and_detail_codes` 覆盖通过、七类失败及详情码 |
 | 6. 基线与可归因回放 | [基线 JSON](../runs/20261227T151954Z-1.0.0-b6b7b223/report.json) 和 [回放 JSON](../runs/20261227T152515Z-1.0.0-98ee9713/report.json) 的套件哈希相同。原始 `runs/20261227T151954Z-1.0.0-b6b7b223/manifest.json` 覆盖所有来源，17 份正文可读。另见 `test_replay_of_baseline_is_attributable` |
 | 7. 中文标题和对比句 | [基线](../runs/20261227T151954Z-1.0.0-b6b7b223/report.md)、[回放](../runs/20261227T152515Z-1.0.0-98ee9713/report.md) 与渲染结果一致。见 `test_markdown_layout`、`test_locked_wording_matches_requirements`、`test_comparison_precedence_and_sentence` |
-| 8. 证据脱敏 | 两轮入仓证据已检查，无密钥或整页正文，引用各不超过 400 字符。见 `test_reports_hold_no_page_text_or_secrets`、`test_attempt_records_redact_before_cut`、`test_no_page_text_in_outputs` |
+| 8. 证据脱敏 | 三轮入仓证据已检查，无密钥或整页正文，引用各不超过 400 字符。见 `test_reports_hold_no_page_text_or_secrets`、`test_attempt_records_redact_before_cut`、`test_no_page_text_in_outputs` |
 | 9. 自动评分 | 报告来自运行器和确定性评分器，无访谈、试玩或人工打分。见 `test_signals_follow_section_5_4`、`test_case_matches_hand_result` |
-| 10. 命令行独立运行 | 两次官方运行全程使用命令行，无图形界面依赖。见 `test_official_frozen_run_without_history` |
+| 10. 命令行独立运行 | 三次官方运行全程使用命令行，无图形界面依赖。见 `test_official_frozen_run_without_history` |
