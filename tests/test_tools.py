@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -243,6 +244,26 @@ def test_distinct_snapshots_are_regular_files_with_unchanged_hashes(tmp_path):
     files = list(tmp_path.iterdir())
     assert len(files) == 2
     assert {p.read_bytes() for p in files} == {PAGE_A, PAGE_B}
+
+
+def test_shared_snapshot_is_not_rewritten_for_another_item(tmp_path):
+    ref = write_snapshot(tmp_path, PAGE_A)
+    stored, = _snapshot_directory(tmp_path).iterdir()
+    # An interrupted second write could destroy the first item's evidence.
+    os.utime(stored, (946684800, 946684800))
+    previous = stored.stat().st_mtime_ns
+    assert write_snapshot(tmp_path, PAGE_A) == ref
+    assert stored.stat().st_mtime_ns == previous
+    assert stored.read_bytes() == PAGE_A
+
+
+def test_snapshot_conflict_preserves_the_existing_bytes(tmp_path):
+    write_snapshot(tmp_path, PAGE_A)
+    stored, = _snapshot_directory(tmp_path).iterdir()
+    stored.write_bytes(PAGE_B)
+    with pytest.raises(OSError, match="snapshot"):
+        write_snapshot(tmp_path, PAGE_A)
+    assert stored.read_bytes() == PAGE_B
 
 
 @pytest.mark.parametrize("separator", [":", "-"])

@@ -164,7 +164,15 @@ def write_snapshot(snapshots_dir: str | Path, body: bytes) -> str:
     ref = sha256_ref(body)
     d = _snapshot_directory(Path(snapshots_dir))
     d.mkdir(parents=True, exist_ok=True)
-    (d / _snapshot_names(ref)[0]).write_bytes(body)
+    path = d / _snapshot_names(ref)[0]
+    # Earlier items in this run can already reference the same file.
+    # Never truncate their evidence while storing a duplicate response.
+    try:
+        with path.open("xb") as stream:
+            stream.write(body)
+    except FileExistsError:
+        if path.read_bytes() != body:
+            raise OSError(f"existing snapshot does not match {ref}") from None
     return ref
 
 
