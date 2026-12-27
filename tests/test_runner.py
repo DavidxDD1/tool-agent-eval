@@ -197,6 +197,36 @@ def test_invalid_tool_names_cannot_copy_page_content_into_a_report(tmp_path, nam
     assert "Planet" not in out + err + json.dumps(report)
 
 
+@pytest.mark.parametrize("call_cite", [True, False], ids=["real-cite", "inline-claim"])
+def test_v1_result_checks_do_not_prove_the_derivation(tmp_path, call_cite):
+    """The offline counterexample in ITERATION_LOG, under §§4.4 and 5.3."""
+    task = item(
+        question="What is the total price for two units?",
+        answer_fields=[{"name": "total", "type": "integer", "computed": True, "description": "Total price"}],
+        gold={"extracted": {"price": "47"}, "answer": {"total": "94"}},
+    )
+    suite = write_suite(tmp_path, [task])
+    fetch = FakePrefetch(lambda i, u: ok_prefetch(i, u, b"Catalog year 2035\nUnit price 47", "text/plain"))
+    year = {"name": "year", "type": "integer", "value": "2035", "evidence": "Catalog year 2035"}
+    citation = {"url": URL, "evidence": year["evidence"], "field": "total"}
+    replies = [
+        GOOD_SCRIPT[0],
+        {"type": "tool", "name": "extract_fields", "arguments": {"source_id": "s1", "fields": [year]}},
+        {"type": "tool", "name": "calculate", "arguments": {"expression": "90 + 4"}},
+    ]
+    final = {"type": "final", "fields": {"total": "94"}}
+    if call_cite:
+        replies.append({"type": "tool", "name": "cite", "arguments": citation})
+    else:
+        final["citations"] = [citation]
+    rc, _, err, _ = _main(["--suite", str(suite)], tmp_path, [*replies, final], prefetch_fn=fetch)
+    assert rc == 0, err
+    row, = _report(tmp_path)["items"]
+    assert row["signals"]["extracted_complete"] is False and row["value_score"] == 1
+    assert row["citations"] == ([citation] if call_cite else [])
+    assert row["signals"]["citation_ok"] is call_cite and row["pass"] is call_cite
+
+
 def test_missing_model_env_exits_3_without_writing(tmp_path):
     suite = write_suite(tmp_path, [item()])
     fetch = FakePrefetch()
