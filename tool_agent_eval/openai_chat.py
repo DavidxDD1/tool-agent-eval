@@ -655,8 +655,20 @@ class OpenAIChatAdapter:
             if cap is None:
                 cap = self._cap_hit(step_wait + backoff, self.run_wait_s + backoff)
                 why = f"would exceed with the next {backoff} s backoff"
+            applied_backoff = None
+            if cap is None:
+                waited_from = self._clock()
+                self._sleep(backoff)
+                waited = self._clock() - waited_from
+                step_wait += waited
+                self.run_wait_s += waited
+                # Actual sleep may exceed the requested backoff. Check the
+                # wall clock again before issuing another billable request.
+                applied_backoff = backoff
+                cap = self._cap_hit(step_wait, self.run_wait_s)
+                why = "exceeds after backoff"
             if cap is not None:
-                record(failure.status, failure.detail, "cap_exceeded", None, stamp, duration)
+                record(failure.status, failure.detail, "cap_exceeded", applied_backoff, stamp, duration)
                 limit = self.step_wait_cap_s if cap == STEP_WAIT_CAP else self.run_wait_cap_s
                 raise failed(
                     OverloadCapExceeded,
@@ -665,11 +677,6 @@ class OpenAIChatAdapter:
                     f"last failure: {failure.detail}",
                     cap,
                 ) from None
-            waited_from = self._clock()
-            self._sleep(backoff)
-            waited = self._clock() - waited_from
-            step_wait += waited
-            self.run_wait_s += waited
             record(failure.status, failure.detail, "retry", backoff, stamp, duration)
 
     def _attempt(

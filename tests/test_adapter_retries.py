@@ -417,6 +417,22 @@ def test_step_cap_reached_exactly_by_a_backoff_still_continues():
     assert outcomes(records) == ["retry"] * 11 + ["ok"]
 
 
+@pytest.mark.parametrize("cap", ["step", "run"])
+def test_backoff_oversleep_exceeds_cap_before_next_request(cap):
+    clock = Clock()
+    t = Transport([(503, b""), text_resp("never")])
+    adapter = OpenAIChatAdapter(
+        MODEL, KEY, transport=t, clock=clock, now=clock.now,
+        sleep=lambda seconds: clock.sleep(seconds + 0.5), **{f"{cap}_wait_cap_s": 2},
+    )
+    with pytest.raises(OverloadCapExceeded) as e:
+        call(adapter)
+    assert len(t.calls) == 1 and e.value.cap == f"adapter_retry_wait_{cap}_s"
+    assert e.value.step_wait_s == e.value.run_wait_s == 2.5
+    assert outcomes(call.records) == ["cap_exceeded"]
+    assert call.records[0]["backoff_s"] == 2
+
+
 def test_step_cap_equal_then_another_failure_stops():
     clock = Clock()
     t = Transport([after(clock, 68, (503, b""))] + [(503, b"")] * 11 + [text_resp("never")])
