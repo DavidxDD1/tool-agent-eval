@@ -126,6 +126,8 @@ python -m tool_agent_eval.runner --suite eval/frozen/v1.0.0.yaml --replay 202612
 
 在同一台 Windows 机器上复测原始提交 `3862885`，844 项通过，1 项失败。损坏正文被报告为缺失，原因是文件名中的冒号在 NTFS 下有特殊含义。改用普通文件名并兼容旧快照后，`c0f0077` 的 848 项测试全部通过。后续还复现并修复了格式异常的输入、深层 HTML 解析、同一运行编号对应两份相互矛盾的报告等问题。这些维护改动没有修改已公布的成绩。
 
+2026-12-28（GMT+8）在临时夹具中，保持答案不变，调低一题得分并重算汇总，旧版仍接受这份基线。相同脚本回放后，报告显示多通过一题。`aac83a0` 在套件字节相同时用原评分器核对公开答案值、工具调用摘要和能复算的信号。显式指定矛盾的报告时，运行器在首次模型请求前以 3 退出。计算题仍保留“最终值正确、计算输出不符合要求”的真实失败。上述五个 Python 环境分别通过 1,039 项本机测试，公开副本各通过 1,038 项、跳过 1 项。此次仅做离线验证。
+
 `test_published_v1_reports_match_log` 从公开字段复算答案得分、核对工具摘要和对比结果。完整的抽取与计算输出未入仓，不能从摘要重建全部评分过程。`test_local_v1_snapshots_and_citations` 在原目录核对正文与引用。干净副本不含私有清单和网页，会明确跳过这一项。检测到部分存档时，缺失或冲突会导致测试失败。
 
 | 条目 | 结论与可复查证据 |
@@ -140,3 +142,5 @@ python -m tool_agent_eval.runner --suite eval/frozen/v1.0.0.yaml --replay 202612
 | 8. 证据脱敏 | 三轮入仓证据已检查，无密钥或整页正文，引用各不超过 400 字符。见 `test_reports_hold_no_page_text_or_secrets`、`test_attempt_records_redact_before_cut`、`test_no_page_text_in_outputs`、`test_successful_response_echoing_key_never_reaches_the_agent`、`test_model_credential_stays_on_the_configured_request`、`test_invalid_tool_names_cannot_copy_page_content_into_a_report` |
 | 9. 自动评分 | 报告来自运行器和确定性评分器，无访谈、试玩或人工打分。见 `test_signals_follow_section_5_4`、`test_case_matches_hand_result` |
 | 10. 命令行独立运行 | 三次官方运行全程使用命令行，无图形界面依赖。见 `test_official_frozen_run_without_history` |
+
+第 6 项的两组对照见 `test_direct_answer_cannot_be_marked_wrong_to_inflate_a_later_gain` 和 `test_replay_keeps_real_failure_when_calculation_output_was_omitted`。
