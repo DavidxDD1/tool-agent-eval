@@ -405,6 +405,42 @@ def test_chained_replay_reads_the_original_live_snapshots(tmp_path):
     assert c["baseline_run_id"] == first and c["agent_delta_valid"] is True
 
 
+@pytest.mark.parametrize("field", ["content_type", "final_url", "replay_of", "source_identity"])
+def test_conflicting_copy_of_live_manifest_stops_before_model(tmp_path, field):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    live = _official(tmp_path, suite)
+    prior = _official(tmp_path, suite, prefetch_fn=NoPrefetch(), extra=["--replay", live])
+    path = tmp_path / "runs" / (live if field == "source_identity" else prior) / "manifest.json"
+    manifest = json.loads(path.read_bytes())
+    if field == "source_identity":
+        manifest["snapshot_source_run_id"] = prior
+    elif field == "replay_of":
+        manifest["replay_of"] = "unrelated"
+    else:
+        manifest["records"][0][field] = "text/plain" if field == "content_type" else URL + "/wrong"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    rc, summary, err, adapters = _run(tmp_path, ["--suite", str(suite), "--replay", prior], prefetch_fn=NoPrefetch())
+    assert rc == 3 and summary is None and "manifest" in err
+    assert not adapters[0].calls and _latest(tmp_path) == prior + "\n"
+    assert set(_run_dirs(tmp_path)) == {live, prior}
+
+
+def test_replaced_body_and_manifest_hash_conflict_with_report(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    live = _official(tmp_path, suite)
+    folder = tmp_path / "runs" / live
+    manifest = json.loads((folder / "manifest.json").read_bytes())
+    replacement = PAGE + b" "
+    manifest["records"][0].update(
+        content_hash=runner.write_snapshot(folder / "snapshots", replacement),
+        byte_length=len(replacement),
+    )
+    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    rc, _, err, adapters = _run(tmp_path, ["--suite", str(suite), "--replay", live], prefetch_fn=NoPrefetch())
+    assert rc == 3 and "manifest" in err and not adapters[0].calls
+    assert _run_dirs(tmp_path) == [live] and _latest(tmp_path) == live + "\n"
+
+
 def test_replay_with_other_baseline_is_replay_baseline_mismatch(tmp_path):
     suite = write_frozen_suite(tmp_path, frozen_items())
     a = _official(tmp_path, suite)
@@ -497,6 +533,15 @@ def test_inconsistent_prefetch_metadata_is_not_attributable(tmp_path):
     source.records[0]["byte_length"] += 1
     assert not runner.replay_snapshot_complete(source, items)
     source.records[0] = failed_prefetch("item-00", URL, "snapshot_missing").record.to_manifest()
+    assert not runner.replay_snapshot_complete(source, items)
+
+
+@pytest.mark.parametrize("field, value", [("byte_length", float(len(PAGE))), ("ok", 1), ("truncated", 0)])
+def test_manifest_does_not_confuse_json_numbers_and_booleans(tmp_path, field, value):
+    items = frozen_items()
+    base = _official(tmp_path, write_frozen_suite(tmp_path, items))
+    source = runner.load_replay(tmp_path / "runs", base)
+    source.records[0][field] = value
     assert not runner.replay_snapshot_complete(source, items)
 
 

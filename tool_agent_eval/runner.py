@@ -208,24 +208,49 @@ class ReplaySource:
         return ReplaySnapshots(self.records, self.snapshots_dir)
 
 
-def load_replay(runs_dir: Path, replay_of: str, suite: Suite | None = None) -> ReplaySource:
-    """Locate the manifest of ``runs/<replay_of>`` and the snapshot bytes of
-    its ``snapshot_source_run_id`` (copied along replay chains, §7.2)."""
-    run_dir = _run_dir(runs_dir, replay_of, "--replay")
+def _read_manifest(run_dir: Path) -> dict[str, Any]:
     try:
         manifest = _read_json(run_dir / "manifest.json")
     except (OSError, ValueError) as e:
-        raise RunnerError(f"cannot read manifest of replayed run {replay_of}: {e}") from None
+        raise RunnerError(f"cannot read manifest of run {run_dir.name}: {e}") from None
     if not isinstance(manifest, dict) or not isinstance(manifest.get("records"), list) or not all(
         isinstance(r, dict) for r in manifest["records"]
     ):
-        raise RunnerError(f"manifest of replayed run {replay_of} has no records list")
+        raise RunnerError(f"manifest of run {run_dir.name} has no records list")
+    if manifest.get("run_id") != run_dir.name:
+        raise RunnerError(f"manifest run_id does not match {run_dir.name}")
     for record in manifest["records"]:
         if not all(isinstance(record.get(k), str) for k in ("item_id", "requested_url")) or any(
             record.get(k) is not None and not isinstance(record[k], str)
             for k in ("error", "final_url", "content_type", "content_hash")
         ):
-            raise RunnerError(f"invalid record in manifest of {replay_of}")
+            raise RunnerError(f"invalid record in manifest of {run_dir.name}")
+    return manifest
+
+
+def _check_snapshot_refs(report: dict[str, Any], records: list[dict[str, Any]]) -> None:
+    # Missing records and missing/damaged bodies go through fetch_url (§7.2).
+    # Contradictory identities in two stored documents are input errors.
+    by_url = {(r["item_id"], r["requested_url"]): r for r in records}
+    for item in report["items"]:
+        refs = item.get("content_hashes")
+        if not isinstance(refs, list):
+            raise RunnerError("invalid content_hashes in replay report")
+        for ref in refs:
+            if not isinstance(ref, dict) or not isinstance(ref.get("url"), str):
+                raise RunnerError("invalid snapshot reference in replay report")
+            record = by_url.get((item["id"], ref["url"]))
+            if record is not None and any(
+                k in record and record[k] != ref.get(k) for k in ("content_hash", "truncated")
+            ):
+                raise RunnerError(f"report and manifest disagree for {item['id']}")
+
+
+def load_replay(runs_dir: Path, replay_of: str, suite: Suite | None = None) -> ReplaySource:
+    """Locate the manifest of ``runs/<replay_of>`` and the snapshot bytes of
+    its ``snapshot_source_run_id`` (copied along replay chains, §7.2)."""
+    run_dir = _run_dir(runs_dir, replay_of, "--replay")
+    manifest = _read_manifest(run_dir)
 
     try:
         report = _read_json(run_dir / "report.json")
@@ -237,18 +262,26 @@ def load_replay(runs_dir: Path, replay_of: str, suite: Suite | None = None) -> R
         if not isinstance(report, dict) or type(report.get("complete")) is not bool:
             raise RunnerError(f"invalid report.json for {replay_of}")
     source = manifest.get("snapshot_source_run_id")
-    if manifest.get("run_id") != replay_of:
-        raise RunnerError(f"manifest run_id does not match {replay_of}")
     if report is not None and (
         report.get("run_id") != replay_of or report.get("snapshot_source_run_id") != source
-        or (report.get("mode") == "live" and source != replay_of)
+        or report.get("replay_of") != manifest.get("replay_of")
+        or report.get("mode") != ("live" if source == replay_of else "replay")
     ):
         raise RunnerError(f"inconsistent report or manifest identity for {replay_of}")
     if report is not None and not report["complete"]:
         report = None
-    if report is not None and not _usable_report(report, suite):
-        raise RunnerError(f"inconsistent report.json for {replay_of}")
+    if report is not None:
+        if not _usable_report(report, suite):
+            raise RunnerError(f"inconsistent report.json for {replay_of}")
+        _check_snapshot_refs(report, manifest["records"])
     source_dir = _run_dir(runs_dir, source, f"snapshot_source_run_id of {replay_of}")
+    if source != replay_of and (source_dir / "manifest.json").is_file():
+        # Content-Type, for example, changes the model text without changing the body hash.
+        original = _read_manifest(source_dir)
+        if original.get("snapshot_source_run_id") != source or any(
+            record not in original["records"] for record in manifest["records"]
+        ):
+            raise RunnerError(f"manifest of {replay_of} conflicts with source manifest {source}")
     return ReplaySource(
         replay_of=replay_of,
         snapshot_source_run_id=source,
@@ -282,6 +315,8 @@ def replay_snapshot_complete(source: ReplaySource, suite_items: Sequence[Mapping
                 return False
             continue
         if r["ok"] is not True or r["error"] is not None or not isinstance(r["truncated"], bool):
+            return False
+        if type(r["byte_length"]) is not int or not 0 <= r["byte_length"] <= LIMITS["max_body_bytes"]:
             return False
         try:
             body = read_snapshot(source.snapshots_dir, r["content_hash"])
