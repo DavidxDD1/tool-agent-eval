@@ -6,8 +6,9 @@ from pathlib import Path
 
 import pytest
 
+from tool_agent_eval.grader import grade
 from tool_agent_eval.report import ITEM_KEYS, compare, no_previous_run, render_markdown
-from tool_agent_eval.runner import load_baseline, load_replay, replay_snapshot_complete
+from tool_agent_eval.runner import ATTEMPT_KEYS, load_baseline, load_replay, replay_snapshot_complete
 from tool_agent_eval.suite import load_suite
 from tool_agent_eval.tools import LIMITS, ItemTools
 
@@ -40,11 +41,22 @@ def test_published_v1_reports_match_log():
         assert report["n_total"] == int(entry["after_total"]) == len(suite.items) == 20
         assert report["n_passed"] == int(entry["after_passed"])
         assert report["success_rate"] == float(entry["after_success_rate"])
-        assert [row["id"] for row in report["items"]] == [item["id"] for item in suite.items]
-        for row in report["items"]:
-            assert set(row) == set(ITEM_KEYS)
-            assert all(set(c) == {"step", "name", "ok", "error"} for c in row["tool_calls"])
-            assert all(1 <= len(c["evidence"]) <= 400 for c in row["citations"])
+        for item, row in zip(suite.items, report["items"], strict=True):
+            assert item["id"] == row["id"] and set(row) == set(ITEM_KEYS)
+            calls = row["tool_calls"]
+            assert all(set(c) == {"step", "name", "ok", "error"} for c in calls)
+            assert all(set(a) == set(ATTEMPT_KEYS) for a in row["adapter_retries"])
+            assert [ref["url"] for ref in row["content_hashes"]] == item["source_urls"]
+            assert all(set(ref) == {"url", "content_hash", "truncated"} for ref in row["content_hashes"])
+            assert len(row["citations"]) == sum(c["name"] == "cite" and c["ok"] for c in calls)
+            for citation in row["citations"]:
+                assert set(citation) == {"url", "evidence", "field"} and 1 <= len(citation["evidence"]) <= 400
+            # Public calls omit tool outputs. Only recompute the value score and
+            # signals that do not depend on extraction or calculation outputs.
+            check = grade(item, row["final_fields"], calls)
+            assert check.value_score == row["value_score"]
+            for key in ("value_score", "disallowed_calls", "fetch_errors", "citation_ok", "required_tools_ok"):
+                assert check.signals[key] == row["signals"][key], (rid, item["id"], key)
         assert (folder / "report.md").read_text(encoding="utf-8") == render_markdown(report)
 
         comparison = report["comparison"]
@@ -55,6 +67,7 @@ def test_published_v1_reports_match_log():
             assert report["replay_of"] is None and comparison == no_previous_run(report["success_rate"])
         elif comparison["agent_delta_valid"]:
             before = reports[entry["before_run_id"]]
+            assert report["model"] == before["model"]
             # Recompute the published claim under its stated snapshot condition.
             # The separate local test checks that condition against the actual bytes.
             assert comparison == compare(report, before, snapshot_complete=True)
