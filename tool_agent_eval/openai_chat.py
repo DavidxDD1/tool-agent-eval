@@ -81,6 +81,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit
 
+from ._json import decode_json
 from .agent import (
     MODEL_ENV,
     TEMPERATURE,
@@ -300,8 +301,8 @@ def reply_text(message: Mapping[str, Any]) -> str:
         arguments: Any = raw
         if isinstance(raw, str):
             try:
-                arguments = json.loads(raw)
-            except (ValueError, RecursionError):
+                arguments = decode_json(raw)
+            except ValueError:
                 arguments = raw  # left for the tool to reject as invalid_arguments
         return json.dumps(
             {"type": "tool", "name": fn.get("name"), "arguments": arguments}, ensure_ascii=False
@@ -762,8 +763,8 @@ def _clip(text: str) -> str:
 
 def _json_or_none(raw: bytes) -> Any:
     try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError, RecursionError):
+        return decode_json(raw.decode("utf-8"))
+    except ValueError:
         return None
 
 

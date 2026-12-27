@@ -664,7 +664,10 @@ def test_unreadable_baseline_exits_3_before_run_dir(tmp_path):
 
 
 @pytest.mark.parametrize("flag", ["--baseline", "--replay"])
-@pytest.mark.parametrize("problem", ["item", "duplicate", "pass", "rate", "taxonomy", "bool_count", "json", "null"])
+@pytest.mark.parametrize("problem", [
+    "item", "duplicate", "pass", "rate", "taxonomy", "bool_count", "json", "null",
+    "conflicting_keys", "surrogate", "non_finite", "too_deep",
+])
 def test_corrupt_comparison_input_stops_before_paid_work(tmp_path, flag, problem):
     suite = write_frozen_suite(tmp_path, frozen_items())
     base = _official(tmp_path, suite)
@@ -683,6 +686,14 @@ def test_corrupt_comparison_input_stops_before_paid_work(tmp_path, flag, problem
     elif problem == "bool_count":
         data["n_failed"] = False
     body = {"json": "{", "null": "null"}.get(problem, json.dumps(data))
+    if problem == "conflicting_keys":
+        body = '{"official": false,' + body[1:]
+    elif problem == "surrogate":
+        body = json.dumps(dict(data, model="\ud800"))
+    elif problem == "non_finite":
+        body = json.dumps(dict(data, temperature=float("inf")))
+    elif problem == "too_deep":
+        body = "[" * 1200 + "0" + "]" * 1200
     path.write_text(body, encoding="utf-8")
     fetch = FakePrefetch()
     args = ["--suite", str(suite), flag, str(path) if flag == "--baseline" else base]

@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
+from ._json import decode_json
 from .tools import LIMITS
 
 SYSTEM_PROMPT_PATH = Path(__file__).with_name("system_prompt.txt")
@@ -264,8 +265,8 @@ def final_is_valid(fields: Any, names: Sequence[str]) -> bool:
 def parse_reply(text: str) -> dict[str, Any] | None:
     """The reply as a JSON object, or ``None`` if it is not exactly one object."""
     try:
-        obj = json.loads(text)
-    except (ValueError, RecursionError):
+        obj = decode_json(text)
+    except ValueError:
         return None
     return obj if isinstance(obj, dict) else None
 

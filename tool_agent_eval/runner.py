@@ -54,6 +54,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence, TextIO
 
+from ._json import decode_json
 from .agent import (
     TEMPERATURE,
     AdapterError,
@@ -173,7 +174,7 @@ def _run_dir(runs_dir: Path, run_id: Any, what: str) -> Path:
 
 
 def _read_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
+    return decode_json(path.read_text(encoding="utf-8"))
 
 
 def _usable_report(data: Any, suite: Suite | None = None) -> bool:

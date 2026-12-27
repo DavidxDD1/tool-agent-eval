@@ -83,6 +83,24 @@ def test_parse_reply_accepts_surrounding_whitespace():
     assert parse_reply('  {"type": "final", "fields": {}}\n') == {"type": "final", "fields": {}}
 
 
+def test_json_escapes_preserve_a_valid_non_bmp_character():
+    assert parse_reply(r'{"label":"\ud83d\udcbe"}') == {"label": "\U0001f4be"}
+
+
+@pytest.mark.parametrize("reply", [
+    r'{"type":"final","fields":{"radius_km":"3","diameter_km":"\ud800"}}',
+    '{"type":"tool","name":NaN,"arguments":{}}',
+    '{"type":"tool","name":1e500,"arguments":{}}',
+    '{"type":"tool","name":"fetch_url","name":"cite","arguments":{}}',
+], ids=["surrogate", "nan", "overflow", "duplicate-key"])
+def test_unusable_json_gets_one_correction_without_a_tool_call(reply):
+    res, tools, adapter, _ = _run([reply, *GOOD_SCRIPT])
+    assert res.steps == 6 and res.final_fields == GOOD_SCRIPT[-1]["fields"]
+    assert res.events[0]["kind"] == "parse_error"
+    assert adapter.calls[1][-1] == {"role": "user", "content": PARSE_ERROR_MESSAGE}
+    assert [c["step"] for c in tools.trace] == [2, 3, 4, 5]
+
+
 def test_unknown_type_is_a_contract_error_step():
     replies = [{"type": "answer", "fields": {}}, *GOOD_SCRIPT]
     res, _, adapter, _ = _run(replies)
