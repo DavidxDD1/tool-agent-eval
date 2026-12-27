@@ -667,6 +667,7 @@ def test_unreadable_baseline_exits_3_before_run_dir(tmp_path):
 @pytest.mark.parametrize("problem", [
     "item", "duplicate", "pass", "rate", "taxonomy", "bool_count", "json", "null",
     "conflicting_keys", "surrogate", "non_finite", "too_deep",
+    "no_final", "no_trace", "no_refs", "duplicate_ref", "other_url", "conflicting_score", "below_threshold",
 ])
 def test_corrupt_comparison_input_stops_before_paid_work(tmp_path, flag, problem):
     suite = write_frozen_suite(tmp_path, frozen_items())
@@ -685,6 +686,21 @@ def test_corrupt_comparison_input_stops_before_paid_work(tmp_path, flag, problem
         data["failure_taxonomy"]["wrong_answer"] = "broken"
     elif problem == "bool_count":
         data["n_failed"] = False
+    elif problem == "no_final":
+        data["items"][0]["final_fields"] = None  # still claims a pass
+    elif problem == "no_trace":
+        del data["items"][0]["tool_calls"]
+    elif problem == "no_refs":
+        data["items"][0]["content_hashes"] = []
+    elif problem == "duplicate_ref":
+        data["items"][0]["content_hashes"] *= 2
+    elif problem == "other_url":
+        data["items"][0]["content_hashes"][0]["url"] = URL + "/other"
+    elif problem == "conflicting_score":
+        data["items"][0]["signals"]["value_score"] = 0
+    elif problem == "below_threshold":
+        data["items"][0]["signals"]["value_score"] = data["items"][0]["value_score"] = 0.5
+        data.update(runner.totals(data["items"]))
     body = {"json": "{", "null": "null"}.get(problem, json.dumps(data))
     if problem == "conflicting_keys":
         body = '{"official": false,' + body[1:]
@@ -701,6 +717,29 @@ def test_corrupt_comparison_input_stops_before_paid_work(tmp_path, flag, problem
     assert rc == 3 and summary is None and "report" in err
     assert not fetch.calls and not adapters[0].calls
     assert _run_dirs(tmp_path) == [base] and _latest(tmp_path) == base + "\n"
+
+
+def test_explicit_copy_cannot_disagree_with_the_replayed_run(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    base = _official(tmp_path, suite)
+    other = _official(tmp_path, suite, replies=[WRONG_FINAL] * N)
+    copy = tmp_path / "copy.json"
+    # Two plausible reports, same identity, opposite scores. Treat this as a
+    # corrupt input before charging for a replay, not a 0% -> 100% improvement.
+    edited, _ = _report(tmp_path, other)
+    edited["run_id"] = edited["snapshot_source_run_id"] = base
+    copy.write_text(json.dumps(edited), encoding="utf-8")
+    args = ["--suite", str(suite), "--replay", base, "--baseline", str(copy)]
+    rc, summary, err, adapters = _run(tmp_path, args, prefetch_fn=NoPrefetch())
+    assert rc == 3 and summary is None and "baseline" in err and not adapters[0].calls
+    assert _run_dirs(tmp_path) == sorted([base, other]) and _latest(tmp_path) == other + "\n"
+
+    # Whitespace and JSON key order do not change the meaning of the report.
+    copy.write_text(json.dumps(_report(tmp_path, base)[0], sort_keys=True), encoding="utf-8")
+    rc, summary, err, _ = _run(tmp_path, args, prefetch_fn=NoPrefetch())
+    assert rc == 0, err
+    comparison = _report(tmp_path, summary["run_id"])[0]["comparison"]
+    assert comparison["agent_delta_valid"] and comparison["success_rate_delta"] == 0
 
 
 def test_explicit_baseline_on_live_run(tmp_path):

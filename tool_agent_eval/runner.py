@@ -62,12 +62,13 @@ from .agent import (
     ConfigError,
     agent_task,
     default_adapter,
+    final_is_valid,
     model_from_env,
     run_agent,
 )
 from .grader import FAILURE_TYPES, grade
 from .prefetch import NETWORK_ERRORS, PrefetchResult, prefetch
-from .report import build_report, render_markdown, totals
+from .report import ITEM_KEYS, build_report, render_markdown, totals
 from .suite import Suite, SuiteError, load_suite
 from .tools import (
     LIMITS,
@@ -177,6 +178,35 @@ def _read_json(path: Path) -> Any:
     return decode_json(path.read_text(encoding="utf-8"))
 
 
+def _usable_evidence(row: dict[str, Any], spec: Mapping[str, Any] | None) -> bool:
+    """Check internal consistency without re-grading a trace that omits tool outputs."""
+    if not set(ITEM_KEYS).issubset(row) or not isinstance(row["signals"], dict):
+        return False
+    score = row["signals"].get("value_score")
+    if type(score) not in (int, float) or score != row["value_score"]:
+        return False
+    if row["pass"] and spec is not None and score < spec["scoring"]["pass_threshold"]:
+        return False
+    if not all(isinstance(row[k], list) for k in ("citations", "tool_calls", "adapter_retries", "content_hashes")):
+        return False
+    fields = row["final_fields"]
+    if fields is None:
+        if row["pass"] or row["value_score"] != 0:
+            return False
+    elif not isinstance(fields, dict):
+        return False
+    elif spec is not None and not final_is_valid(fields, [f["name"] for f in spec["answer_fields"]]):
+        return False
+    urls = set()
+    for ref in row["content_hashes"]:
+        if not isinstance(ref, dict) or not {"url", "content_hash", "truncated"}.issubset(ref):
+            return False
+        if not isinstance(ref["url"], str) or not ref["url"] or ref["url"] in urls:
+            return False
+        urls.add(ref["url"])
+    return bool(urls) and (spec is None or urls == set(spec["source_urls"]))
+
+
 def _usable_report(data: Any, suite: Suite | None = None) -> bool:
     """Check comparison inputs before starting any fetch or model call."""
     if not isinstance(data, dict) or data.get("complete") is not True or type(data.get("official")) is not bool:
@@ -192,6 +222,7 @@ def _usable_report(data: Any, suite: Suite | None = None) -> bool:
         return False
     if any(type(data.get(k)) not in (int, float) for k in ("success_rate", "mean_value_score")):
         return False
+    specs = {it["id"]: it for it in suite.items} if suite and data["suite_sha256"] == suite.sha256 else None
     ids = set()
     for row in items:
         if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"] or row["id"] in ids:
@@ -203,9 +234,12 @@ def _usable_report(data: Any, suite: Suite | None = None) -> bool:
             return False
         if row["failure_type"] not in ((None,) if row["pass"] else FAILURE_TYPES):
             return False
-    if suite and data.get("official") is True and data["suite_sha256"] == suite.sha256:
-        if ids != {it["id"] for it in suite.items}:
+        if specs is not None and row["id"] not in specs:
             return False
+        if not _usable_evidence(row, specs[row["id"]] if specs is not None else None):
+            return False
+    if specs is not None and data["official"] and ids != specs.keys():
+        return False
     return all(data.get(key) == value for key, value in totals(items).items())
 
 
@@ -279,12 +313,7 @@ def _check_snapshot_refs(report: dict[str, Any], records: list[dict[str, Any]]) 
     # Contradictory identities in two stored documents are input errors.
     by_url = {(r["item_id"], r["requested_url"]): r for r in records}
     for item in report["items"]:
-        refs = item.get("content_hashes")
-        if not isinstance(refs, list):
-            raise RunnerError("invalid content_hashes in replay report")
-        for ref in refs:
-            if not isinstance(ref, dict) or not isinstance(ref.get("url"), str):
-                raise RunnerError("invalid snapshot reference in replay report")
+        for ref in item["content_hashes"]:
             record = by_url.get((item["id"], ref["url"]))
             if record is not None and any(
                 k in record and record[k] != ref.get(k) for k in ("content_hash", "truncated")
@@ -543,6 +572,8 @@ def main(
         replay = load_replay(runs_dir, args.replay, suite) if args.replay is not None else None
         if args.baseline is not None:
             baseline = load_baseline(args.baseline, suite)
+            if replay and replay.report and baseline["run_id"] == replay.replay_of and baseline != replay.report:
+                raise RunnerError("explicit baseline conflicts with the report of the same replayed run")
         elif replay is not None:
             baseline = replay.report
         elif official_eligible:
