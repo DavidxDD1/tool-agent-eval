@@ -386,10 +386,14 @@ def replay_snapshot_complete(source: ReplaySource, suite_items: Sequence[Mapping
         if not PrefetchRecord.__dataclass_fields__.keys() <= r.keys():
             return False
         if r["ok"] is False:
-            if r["error"] not in NETWORK_ERRORS or r["content_hash"] is not None:
+            if r["error"] not in NETWORK_ERRORS or any(
+                r[key] is not None for key in ("content_hash", "byte_length", "truncated")
+            ):
                 return False
             continue
         if r["ok"] is not True or r["error"] is not None or not isinstance(r["truncated"], bool):
+            return False
+        if not r["final_url"] or (r["truncated"] and r["byte_length"] != LIMITS["max_body_bytes"]):
             return False
         if type(r["byte_length"]) is not int or not 0 <= r["byte_length"] <= LIMITS["max_body_bytes"]:
             return False

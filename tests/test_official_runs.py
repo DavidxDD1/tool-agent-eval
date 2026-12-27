@@ -602,6 +602,26 @@ def test_manifest_does_not_confuse_json_numbers_and_booleans(tmp_path, field, va
     assert not runner.replay_snapshot_complete(source, items)
 
 
+@pytest.mark.parametrize("field, value", [("final_url", None), ("final_url", ""), ("truncated", True)])
+def test_successful_snapshot_needs_a_destination_and_consistent_length(tmp_path, field, value):
+    items = frozen_items()
+    base = _official(tmp_path, write_frozen_suite(tmp_path, items))
+    source = runner.load_replay(tmp_path / "runs", base)
+    source.records[0][field] = value  # PAGE is shorter than the truncation limit.
+    assert not runner.replay_snapshot_complete(source, items)
+
+
+@pytest.mark.parametrize("field, value", [("byte_length", 12), ("truncated", True)])
+def test_recorded_failure_cannot_claim_a_stored_body(tmp_path, field, value):
+    items = frozen_items()
+    base = _official(tmp_path, write_frozen_suite(tmp_path, items))
+    source = runner.load_replay(tmp_path / "runs", base)
+    source.records[0] = failed_prefetch("item-00", URL).record.to_manifest()
+    assert runner.replay_snapshot_complete(source, items)
+    source.records[0][field] = value
+    assert not runner.replay_snapshot_complete(source, items)
+
+
 @pytest.mark.parametrize("key", ["run_id", "snapshot_source_run_id", "live_source", "item_id", "content_type", "error"])
 def test_malformed_manifest_stops_before_model(tmp_path, key):
     suite = write_frozen_suite(tmp_path, frozen_items())
