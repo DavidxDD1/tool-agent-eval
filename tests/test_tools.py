@@ -235,6 +235,22 @@ def test_replay_without_body_file_is_snapshot_missing(tmp_path):
     assert t.execute("fetch_url", {"url": URL_A}) == {"ok": False, "error": "snapshot_missing"}
 
 
+def test_distinct_snapshots_are_regular_files_with_unchanged_hashes(tmp_path):
+    for body in (PAGE_A, PAGE_B, PAGE_A):
+        assert write_snapshot(tmp_path, body) == sha256_ref(body)
+    # A directory copy must include both bodies, even on Windows/NTFS.
+    files = list(tmp_path.iterdir())
+    assert len(files) == 2
+    assert {p.read_bytes() for p in files} == {PAGE_A, PAGE_B}
+
+
+@pytest.mark.parametrize("separator", [":", "-"])
+def test_replay_original_and_windows_snapshot_names(tmp_path, separator):
+    rec = record(URL_A, PAGE_A)
+    (tmp_path / rec.content_hash.replace(":", separator)).write_bytes(PAGE_A)
+    assert ReplaySnapshots([rec.to_manifest()], tmp_path).body(rec) == PAGE_A
+
+
 def test_replay_hash_mismatch(tmp_path):
     rec = record(URL_A, PAGE_A)
     (tmp_path / rec.content_hash).write_bytes(PAGE_A + b"tampered")

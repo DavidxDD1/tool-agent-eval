@@ -73,6 +73,7 @@ from .tools import (
     LiveSnapshots,
     PrefetchRecord,
     ReplaySnapshots,
+    read_snapshot,
     sha256_ref,
     write_snapshot,
 )
@@ -239,7 +240,7 @@ def replay_snapshot_complete(source: ReplaySource, suite_items: Sequence[Mapping
         if (r.get("item_id"), r.get("requested_url")) not in wanted or not r.get("ok"):
             continue
         try:
-            body = (source.snapshots_dir / str(r.get("content_hash"))).read_bytes()
+            body = read_snapshot(source.snapshots_dir, r.get("content_hash"))
         except OSError:
             return False
         if sha256_ref(body) != r.get("content_hash"):

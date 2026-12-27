@@ -6,12 +6,14 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 
 import pytest
 
 from tool_agent_eval import runner
 from tool_agent_eval.agent import MODEL_ENV, ConfigError, default_adapter
+from tool_agent_eval.tools import sha256_ref
 
 from agent_fakes import (
     GOOD_SCRIPT,
@@ -90,7 +92,10 @@ def test_dev_run_end_to_end(tmp_path):
     (rec,) = manifest["records"]
     assert set(rec) == {"item_id", "requested_url", "ok", "error", "final_url", "content_type",
                         "content_hash", "byte_length", "truncated"}
-    assert (run_dir / "snapshots" / rec["content_hash"]).read_bytes() == PAGE
+    (snapshot,) = (run_dir / "snapshots").iterdir()
+    assert snapshot.read_bytes() == PAGE
+    assert rec["content_hash"] == sha256_ref(PAGE)
+    assert snapshot.name == (rec["content_hash"].replace(":", "-") if os.name == "nt" else rec["content_hash"])
     assert not (tmp_path / "runs" / "LATEST").exists()
     assert not (run_dir / "dev-summary.json").exists()
 
@@ -139,7 +144,7 @@ def test_no_page_text_in_outputs(tmp_path):
     rc, out, *_ = _main(["--suite", str(suite)], tmp_path)
     assert rc == 0
     (run_dir,) = _runs(tmp_path)
-    blobs = [out] + [(run_dir / f).read_text() for f in ("manifest.json", "report.json", "report.md")]
+    blobs = [out] + [(run_dir / f).read_text(encoding="utf-8") for f in ("manifest.json", "report.json", "report.md")]
     for blob in blobs:
         assert "Planet" not in blob and '"text"' not in blob
 
@@ -222,4 +227,4 @@ def test_secret_like_env_not_written(tmp_path):
     (run_dir,) = _runs(tmp_path)
     for f in run_dir.iterdir():
         if f.is_file():
-            assert "sk-secret-value-123" not in f.read_text()
+            assert "sk-secret-value-123" not in f.read_text(encoding="utf-8")

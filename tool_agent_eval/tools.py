@@ -10,6 +10,7 @@ same :func:`tool_agent_eval.text.model_text`.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from dataclasses import asdict, dataclass
 from decimal import Context, Decimal, DivisionByZero, InvalidOperation, ROUND_HALF_EVEN
@@ -119,11 +120,28 @@ class ReplaySnapshots:
         return self._records.get((item_id, url))
 
     def body(self, record: PrefetchRecord) -> bytes:
-        path = self._dir / str(record.content_hash)
         try:
-            return path.read_bytes()
+            return read_snapshot(self._dir, record.content_hash)
         except OSError:
             raise _Missing from None
+
+
+def _snapshot_names(ref: str) -> tuple[str, str]:
+    # A colon denotes an alternate data stream on NTFS. Keep the logical
+    # hash unchanged, but store new Windows bodies as ordinary files.
+    portable = ref.replace(":", "-")
+    return (portable, ref) if os.name == "nt" else (ref, portable)
+
+
+def read_snapshot(directory: Path, ref: str | None) -> bytes:
+    """Read native files first, then legacy NTFS streams or copied Windows files."""
+    if not isinstance(ref, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", ref):
+        raise FileNotFoundError("invalid snapshot reference")
+    native, alternate = _snapshot_names(ref)
+    try:
+        return (directory / native).read_bytes()
+    except FileNotFoundError:
+        return (directory / alternate).read_bytes()
 
 
 def write_snapshot(snapshots_dir: str | Path, body: bytes) -> str:
@@ -131,7 +149,7 @@ def write_snapshot(snapshots_dir: str | Path, body: bytes) -> str:
     ref = sha256_ref(body)
     d = Path(snapshots_dir)
     d.mkdir(parents=True, exist_ok=True)
-    (d / ref).write_bytes(body)
+    (d / _snapshot_names(ref)[0]).write_bytes(body)
     return ref
 
 
