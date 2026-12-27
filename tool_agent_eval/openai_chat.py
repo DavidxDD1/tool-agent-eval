@@ -490,8 +490,11 @@ def redact(text: str, secret: str) -> str:
 
 
 def completions_url(base_url: str) -> str:
-    base = base_url.strip().rstrip("/")
-    return base if base.endswith(COMPLETIONS_PATH) else base + COMPLETIONS_PATH
+    parts = urlsplit(base_url.strip())
+    path = parts.path.rstrip("/")
+    if not path.endswith(COMPLETIONS_PATH):
+        path += COMPLETIONS_PATH
+    return parts._replace(path=path).geturl()
 
 
 # --------------------------------------------------------------------------
@@ -535,7 +538,7 @@ class OpenAIChatAdapter:
         self._now = now
 
     def __repr__(self) -> str:
-        return f"OpenAIChatAdapter(model={self.model!r}, url={self.url!r})"
+        return f"OpenAIChatAdapter(model={self.model!r})"
 
     def request_body(self, messages: Sequence[Message]) -> dict[str, Any]:
         body: dict[str, Any] = {
@@ -786,16 +789,21 @@ def adapter_from_env(model: str, environ: Mapping[str, str]) -> OpenAIChatAdapte
     api_key = (environ.get(API_KEY_ENV) or "").strip()
     if not api_key:
         raise ConfigError(f"{API_KEY_ENV} is not set; the production chat adapter needs it")
+    if not all("!" <= c <= "~" for c in api_key):
+        raise ConfigError(f"{API_KEY_ENV} must be a single ASCII bearer token")
     base_url = (environ.get(BASE_URL_ENV) or "").strip() or DEFAULT_BASE_URL
     if api_key in model:
         raise ConfigError(f"{MODEL_ENV} must not contain the configured credential")
     try:
         parts = urlsplit(base_url)
-        valid = parts.scheme in ("http", "https") and parts.hostname and parts.port != 0
+        valid = (
+            parts.scheme in ("http", "https") and parts.hostname and parts.port != 0
+            and parts.username is None and "#" not in base_url and not re.search(r"[\x00-\x20\x7f]", base_url)
+        )
     except ValueError:  # malformed IPv6 or port; never print the supplied URL
         valid = False
     if not valid:
-        raise ConfigError(f"{BASE_URL_ENV} must be an http(s) URL")
+        raise ConfigError(f"{BASE_URL_ENV} must be an http(s) URL without userinfo, whitespace or fragments")
     if api_key in base_url:
         raise ConfigError(f"{BASE_URL_ENV} must not contain the configured credential")
     return OpenAIChatAdapter(model, api_key, base_url)

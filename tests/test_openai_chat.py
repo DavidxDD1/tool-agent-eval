@@ -155,6 +155,16 @@ def test_base_url_from_env(base, expected):
     assert t.calls[0]["url"] == expected
 
 
+@pytest.mark.parametrize("path", ["/v1/", "/v1/chat/completions"])
+def test_base_url_query_is_preserved_after_the_completions_path(path):
+    query = "?revision=preview&route=internal%2Ftest"
+    t = FakeTransport([text_resp("{}")])
+    a = adapter(t, {**ENV, BASE_URL_ENV: "https://gateway.example.test" + path + query})
+    a.complete(task_messages())
+    assert t.calls[0]["url"] == "https://gateway.example.test/v1/chat/completions" + query
+    assert "internal" not in repr(a)
+
+
 @pytest.mark.parametrize("base", ["ftp://example.test/v1", "example.test/v1", "https://"])
 def test_bad_base_url_is_config_error(base):
     with pytest.raises(ConfigError) as e:
@@ -333,10 +343,15 @@ def test_missing_config_exits_3_before_run_dir_and_prefetch(tmp_path, monkeypatc
     (BASE_URL_ENV, "https://:443"),
     (BASE_URL_ENV, "https://gateway.example.test:bad"),
     (BASE_URL_ENV, "https://gateway.example.test:65536"),
+    (BASE_URL_ENV, "https://gate way.example.test/v1"),
+    (BASE_URL_ENV, "https://gateway.example.test/v1#path"),
+    (BASE_URL_ENV, "https://user:password@gateway.example.test/v1"),
+    (API_KEY_ENV, "invalid\nheader"),
+    (API_KEY_ENV, "粘贴密钥到这里"),
 ])
 def test_invalid_endpoint_or_misplaced_key_stops_before_fetch(tmp_path, monkeypatch, setting, value):
     rc, out, err, transport, fetch = _run(tmp_path, monkeypatch, {**ENV, setting: value})
-    assert rc == 3 and setting in err and KEY not in out + err
+    assert rc == 3 and setting in err and KEY not in out + err and value not in out + err
     assert not transport.calls and not fetch.calls and not (tmp_path / "runs").exists()
 
 
