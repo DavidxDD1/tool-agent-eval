@@ -107,7 +107,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _write_json(path: Path, data: Any) -> None:
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _write_atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -336,7 +336,8 @@ def run_item(
     run_dir: Path,
     prefetch_fn: PrefetchFn,
     clock: Callable[[], float],
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    manifest: dict[str, Any],
+) -> dict[str, Any]:
     """Live: prefetch every ``source_urls`` entry once, then loop and grade."""
     entries = []
     for url in item["source_urls"]:
@@ -344,9 +345,11 @@ def run_item(
         if record.ok and body is not None:
             write_snapshot(run_dir / "snapshots", body)
         entries.append((record, body))
+    # Persist successes and failures before a model request can abort the item.
+    manifest["records"].extend(r.to_manifest() for r, _ in entries)
+    _write_json(run_dir / "manifest.json", manifest)
     tools = ItemTools(item, LiveSnapshots(entries))
-    summary = _grade_item(item, tools, adapter, clock, [r for r, _ in entries])
-    return summary, [r.to_manifest() for r, _ in entries]
+    return _grade_item(item, tools, adapter, clock, [r for r, _ in entries])
 
 
 def replay_item(
@@ -445,7 +448,6 @@ def main(
             "snapshot_source_run_id": source_run_id,
             "records": list(replay.records),  # copied from the replayed run (§7.2)
         }
-    _write_json(run_dir / "manifest.json", manifest)
 
     results: list[dict[str, Any]] = []
     fetch = prefetch_fn or prefetch
@@ -453,11 +455,10 @@ def main(
     failure: str | None = None
     failure_lines: list[str] = []
     try:
+        _write_json(run_dir / "manifest.json", manifest)
         for item in items:  # one at a time, never in parallel (§5.2)
             if snapshots is None:
-                summary, records = run_item(item, adapter, run_dir, fetch, clock)
-                manifest["records"].extend(records)
-                _write_json(run_dir / "manifest.json", manifest)
+                summary = run_item(item, adapter, run_dir, fetch, clock, manifest)
             else:
                 summary = replay_item(item, adapter, snapshots, clock)
             results.append(summary)
@@ -465,6 +466,8 @@ def main(
         failure = str(e)
         # The item has no report entry; its per-attempt record goes out with the error (§5.2).
         failure_lines = attempt_lines(item["id"], e)
+    except OSError as e:
+        failure = f"cannot store run data in {run_dir}: {e}"
 
     complete = failure is None and len(results) == len(items)
     official = official_eligible and complete

@@ -213,6 +213,31 @@ def test_adapter_failure_mid_run_exits_3_and_keeps_latest(tmp_path):
     report, md = _report(tmp_path, second)
     assert report["complete"] is False and report["official"] is False
     assert report["n_total"] == 3 and UNOFFICIAL_SENTENCE in md
+    manifest = json.loads((tmp_path / "runs" / second / "manifest.json").read_bytes())
+    # The failed item's prefetch is evidence even though it has no scored entry.
+    assert [r["item_id"] for r in manifest["records"]] == [f"item-{i:02d}" for i in range(4)]
+
+
+def test_failed_prefetch_is_saved_before_adapter_error(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    rc, _, _, _ = _run(tmp_path, ["--suite", str(suite)], [], FakePrefetch(failed_prefetch))
+    assert rc == 3 and _latest(tmp_path) is None
+    (rid,) = _run_dirs(tmp_path)
+    manifest = json.loads((tmp_path / "runs" / rid / "manifest.json").read_bytes())
+    assert manifest["records"] == [failed_prefetch("item-00", URL).record.to_manifest()]
+    assert _report(tmp_path, rid)[0]["items"] == []
+
+
+def test_snapshot_write_failure_is_runner_error(tmp_path, monkeypatch):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+
+    def full(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(runner, "write_snapshot", full)
+    rc, _, err, adapters = _run(tmp_path, ["--suite", str(suite)])
+    assert rc == 3 and "disk full" in err
+    assert not adapters[0].calls and _latest(tmp_path) is None
 
 
 def test_existing_run_directory_is_not_overwritten(tmp_path, monkeypatch):
