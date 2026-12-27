@@ -62,9 +62,9 @@ from .agent import (
     model_from_env,
     run_agent,
 )
-from .grader import grade
+from .grader import FAILURE_TYPES, grade
 from .prefetch import NETWORK_ERRORS, PrefetchResult, prefetch
-from .report import build_report, render_markdown
+from .report import build_report, render_markdown, totals
 from .suite import Suite, SuiteError, load_suite
 from .tools import (
     LIMITS,
@@ -131,34 +131,52 @@ def _read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-_BASELINE_KEYS = ("run_id", "suite_version", "suite_sha256", "n_passed", "n_total", "success_rate",
-                  "failure_taxonomy", "items")
+def _usable_report(data: Any, suite: Suite | None = None) -> bool:
+    """Check comparison inputs before starting any fetch or model call."""
+    if not isinstance(data, dict) or data.get("complete") is not True or type(data.get("official")) is not bool:
+        return False
+    if not all(isinstance(data.get(k), str) and data[k] for k in ("run_id", "suite_version", "suite_sha256")):
+        return False
+    items, taxonomy = data.get("items"), data.get("failure_taxonomy")
+    if not isinstance(items, list) or not items or not isinstance(taxonomy, dict):
+        return False
+    if any(type(data.get(k)) is not int for k in ("n_total", "n_passed", "n_failed")):
+        return False
+    if any(type(v) is not int for v in taxonomy.values()):
+        return False
+    if any(type(data.get(k)) not in (int, float) for k in ("success_rate", "mean_value_score")):
+        return False
+    ids = set()
+    for row in items:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"] or row["id"] in ids:
+            return False
+        ids.add(row["id"])
+        if type(row.get("value_score")) not in (int, float) or not 0 <= row["value_score"] <= 1:
+            return False
+        if type(row.get("pass")) is not bool or "failure_type" not in row:
+            return False
+        if row["failure_type"] not in ((None,) if row["pass"] else FAILURE_TYPES):
+            return False
+    if suite and data.get("official") is True and data["suite_sha256"] == suite.sha256:
+        if ids != {it["id"] for it in suite.items}:
+            return False
+    return all(data.get(key) == value for key, value in totals(items).items())
 
 
-def _usable_report(data: Any) -> bool:
-    return (
-        isinstance(data, dict)
-        and data.get("complete") is True
-        and all(k in data for k in _BASELINE_KEYS)
-        and isinstance(data["items"], list)
-        and isinstance(data["n_total"], int)
-        and isinstance(data["n_passed"], int)
-        and isinstance(data["failure_taxonomy"], dict)
-    )
-
-
-def load_baseline(path: str | Path) -> dict[str, Any]:
+def load_baseline(path: str | Path, suite: Suite | None = None) -> dict[str, Any]:
     """An explicitly named ``--baseline`` report; unusable is a runner error."""
     try:
         data = _read_json(Path(path))
     except (OSError, ValueError) as e:
         raise RunnerError(f"cannot read baseline report {path}: {e}") from None
-    if not _usable_report(data):
+    if not _usable_report(data, suite):
         raise RunnerError(f"baseline report {path} is not a complete report.json")
     return data
 
 
-def latest_baseline(runs_dir: Path, suite_version: str, suite_sha256: str) -> dict[str, Any] | None:
+def latest_baseline(
+    runs_dir: Path, suite_version: str, suite_sha256: str, *, suite: Suite | None = None,
+) -> dict[str, Any] | None:
     """The complete report ``runs/LATEST`` points to, if it is of the same
     suite bytes (same ``suite_version`` and ``suite_sha256``); else ``None``.
 
@@ -171,7 +189,7 @@ def latest_baseline(runs_dir: Path, suite_version: str, suite_sha256: str) -> di
         data = _read_json(_run_dir(runs_dir, run_id, "runs/LATEST") / "report.json")
     except (OSError, ValueError, RunnerError):
         return None
-    if not _usable_report(data):
+    if not _usable_report(data, suite) or data.get("official") is not True or data["run_id"] != run_id:
         return None
     if data["suite_version"] != suite_version or data["suite_sha256"] != suite_sha256:
         return None
@@ -190,7 +208,7 @@ class ReplaySource:
         return ReplaySnapshots(self.records, self.snapshots_dir)
 
 
-def load_replay(runs_dir: Path, replay_of: str) -> ReplaySource:
+def load_replay(runs_dir: Path, replay_of: str, suite: Suite | None = None) -> ReplaySource:
     """Locate the manifest of ``runs/<replay_of>`` and the snapshot bytes of
     its ``snapshot_source_run_id`` (copied along replay chains, §7.2)."""
     run_dir = _run_dir(runs_dir, replay_of, "--replay")
@@ -211,23 +229,32 @@ def load_replay(runs_dir: Path, replay_of: str) -> ReplaySource:
 
     try:
         report = _read_json(run_dir / "report.json")
-    except (OSError, ValueError):
-        report = None
+    except FileNotFoundError:
+        report = None  # A manifest can survive an interrupted run.
+    except (OSError, ValueError) as e:
+        raise RunnerError(f"cannot read report of replayed run {replay_of}: {e}") from None
+    else:
+        if not isinstance(report, dict) or type(report.get("complete")) is not bool:
+            raise RunnerError(f"invalid report.json for {replay_of}")
     source = manifest.get("snapshot_source_run_id")
     if manifest.get("run_id") != replay_of:
         raise RunnerError(f"manifest run_id does not match {replay_of}")
-    if isinstance(report, dict) and (
+    if report is not None and (
         report.get("run_id") != replay_of or report.get("snapshot_source_run_id") != source
         or (report.get("mode") == "live" and source != replay_of)
     ):
         raise RunnerError(f"inconsistent report or manifest identity for {replay_of}")
+    if report is not None and not report["complete"]:
+        report = None
+    if report is not None and not _usable_report(report, suite):
+        raise RunnerError(f"inconsistent report.json for {replay_of}")
     source_dir = _run_dir(runs_dir, source, f"snapshot_source_run_id of {replay_of}")
     return ReplaySource(
         replay_of=replay_of,
         snapshot_source_run_id=source,
         records=list(manifest["records"]),
         snapshots_dir=source_dir / "snapshots",
-        report=report if _usable_report(report) else None,
+        report=report,
     )
 
 
@@ -432,13 +459,13 @@ def main(
         return 3
 
     try:
-        replay = load_replay(runs_dir, args.replay) if args.replay is not None else None
+        replay = load_replay(runs_dir, args.replay, suite) if args.replay is not None else None
         if args.baseline is not None:
-            baseline = load_baseline(args.baseline)
+            baseline = load_baseline(args.baseline, suite)
         elif replay is not None:
             baseline = replay.report
         elif official_eligible:
-            baseline = latest_baseline(runs_dir, suite.version, suite.sha256)
+            baseline = latest_baseline(runs_dir, suite.version, suite.sha256, suite=suite)
         else:
             baseline = None
     except RunnerError as e:

@@ -286,6 +286,27 @@ def test_latest_pointing_nowhere_is_no_previous_run(tmp_path):
     assert rc == 0 and summary["comparison_status"] == "no_previous_run"
 
 
+@pytest.mark.parametrize("problem", ["filtered", "wrong_run", "bad_count", "wrong_item"])
+def test_automatic_comparison_ignores_unusable_latest(tmp_path, problem):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    base = _official(tmp_path, suite)
+    if problem == "filtered":
+        debug = _official(tmp_path, suite, GOOD_SCRIPT, extra=["--item", "item-03"])
+        (tmp_path / "runs" / "LATEST").write_text(debug + "\n", encoding="utf-8")
+    else:
+        report, _ = _report(tmp_path, base)
+        if problem == "wrong_run":
+            report["run_id"] = "another-run"
+        elif problem == "bad_count":
+            report["n_passed"] -= 1
+        else:
+            report["items"][0]["id"] = "unknown"
+        (tmp_path / "runs" / base / "report.json").write_text(json.dumps(report), encoding="utf-8")
+    current = _official(tmp_path, suite)
+    _assert_no_previous_run(*_report(tmp_path, current))
+    assert _latest(tmp_path) == current + "\n"
+
+
 def _assert_no_previous_run(report, md):
     c = report["comparison"]
     assert c["status"] == "no_previous_run" and c["invalid_reason"] is None
@@ -538,6 +559,35 @@ def test_unreadable_baseline_exits_3_before_run_dir(tmp_path):
         rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite), "--baseline", str(path)])
         assert rc == 3 and "baseline" in err
     assert not (tmp_path / "runs").exists()
+
+
+@pytest.mark.parametrize("flag", ["--baseline", "--replay"])
+@pytest.mark.parametrize("problem", ["item", "duplicate", "pass", "rate", "taxonomy", "bool_count", "json", "null"])
+def test_corrupt_comparison_input_stops_before_paid_work(tmp_path, flag, problem):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    base = _official(tmp_path, suite)
+    path = tmp_path / "runs" / base / "report.json"
+    data = json.loads(path.read_bytes())
+    if problem == "item":
+        data["items"][0] = None
+    elif problem == "duplicate":
+        data["items"][0]["id"] = data["items"][1]["id"]
+    elif problem == "pass":
+        data["items"][0]["pass"] = "false"
+    elif problem == "rate":
+        data["success_rate"] = 0.25
+    elif problem == "taxonomy":
+        data["failure_taxonomy"]["wrong_answer"] = "broken"
+    elif problem == "bool_count":
+        data["n_failed"] = False
+    body = {"json": "{", "null": "null"}.get(problem, json.dumps(data))
+    path.write_text(body, encoding="utf-8")
+    fetch = FakePrefetch()
+    args = ["--suite", str(suite), flag, str(path) if flag == "--baseline" else base]
+    rc, summary, err, adapters = _run(tmp_path, args, prefetch_fn=fetch)
+    assert rc == 3 and summary is None and "report" in err
+    assert not fetch.calls and not adapters[0].calls
+    assert _run_dirs(tmp_path) == [base] and _latest(tmp_path) == base + "\n"
 
 
 def test_explicit_baseline_on_live_run(tmp_path):
