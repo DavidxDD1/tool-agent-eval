@@ -536,6 +536,9 @@ class OpenAIChatAdapter:
             "messages": to_chat_messages(messages),
             "temperature": TEMPERATURE,
         }
+        # Flash otherwise defaults to thinking mode, which ignores temperature.
+        if self.model == "deepseek-flash":
+            body["thinking"] = {"type": "disabled"}
         tools = tool_definitions(_allowed_tools(messages))
         if tools:
             body["tools"] = tools

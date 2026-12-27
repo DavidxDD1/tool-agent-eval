@@ -101,10 +101,23 @@ def test_request_carries_temperature_0_and_model():
     (call,) = t.calls
     body = call["body"]
     assert body["temperature"] == 0 and type(body["temperature"]) is int
+    assert "thinking" not in body
     assert body["model"] == MODEL
     assert call["headers"]["Authorization"] == f"Bearer {KEY}"
     assert call["headers"]["Content-Type"] == "application/json"
     assert call["headers"]["User-Agent"] == USER_AGENT
+
+
+def test_flash_disables_thinking_so_temperature_zero_applies():
+    t = FakeTransport(script_as_native(GOOD_SCRIPT))
+    a = adapter(t, {**ENV, MODEL_ENV: "deepseek-flash", BASE_URL_ENV: "https://gateway.example.test"})
+    a.complete(task_messages())
+    (call,) = t.calls
+    assert call["url"] == "https://gateway.example.test/chat/completions"
+    body = call["body"]
+    assert body["model"] == "deepseek-flash" and body["temperature"] == 0
+    assert body["thinking"] == {"type": "disabled"}
+    assert body["tools"] == tool_definitions(item()["allowed_tools"])
 
 
 def test_every_request_carries_the_same_browser_user_agent():
