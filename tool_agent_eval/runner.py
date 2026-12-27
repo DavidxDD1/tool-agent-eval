@@ -63,7 +63,7 @@ from .agent import (
     run_agent,
 )
 from .grader import grade
-from .prefetch import PrefetchResult, prefetch
+from .prefetch import NETWORK_ERRORS, PrefetchResult, prefetch
 from .report import build_report, render_markdown
 from .suite import Suite, SuiteError, load_suite
 from .tools import (
@@ -202,16 +202,25 @@ def load_replay(runs_dir: Path, replay_of: str) -> ReplaySource:
         isinstance(r, dict) for r in manifest["records"]
     ):
         raise RunnerError(f"manifest of replayed run {replay_of} has no records list")
+    for record in manifest["records"]:
+        if not all(isinstance(record.get(k), str) for k in ("item_id", "requested_url")) or any(
+            record.get(k) is not None and not isinstance(record[k], str)
+            for k in ("error", "final_url", "content_type", "content_hash")
+        ):
+            raise RunnerError(f"invalid record in manifest of {replay_of}")
 
     try:
         report = _read_json(run_dir / "report.json")
     except (OSError, ValueError):
         report = None
-    source = None
-    if isinstance(report, dict):
-        source = report.get("snapshot_source_run_id")
-    if source is None:
-        source = manifest.get("snapshot_source_run_id")
+    source = manifest.get("snapshot_source_run_id")
+    if manifest.get("run_id") != replay_of:
+        raise RunnerError(f"manifest run_id does not match {replay_of}")
+    if isinstance(report, dict) and (
+        report.get("run_id") != replay_of or report.get("snapshot_source_run_id") != source
+        or (report.get("mode") == "live" and source != replay_of)
+    ):
+        raise RunnerError(f"inconsistent report or manifest identity for {replay_of}")
     source_dir = _run_dir(runs_dir, source, f"snapshot_source_run_id of {replay_of}")
     return ReplaySource(
         replay_of=replay_of,
@@ -230,20 +239,28 @@ def replay_snapshot_complete(source: ReplaySource, suite_items: Sequence[Mapping
     (``ok: false``) are fine."""
     if not source.snapshots_dir.parent.is_dir():
         return False
-    counts = Counter((r.get("item_id"), r.get("requested_url")) for r in source.records)
-    for item in suite_items:
-        for url in item["source_urls"]:
-            if counts[(item["id"], url)] != 1:
-                return False
     wanted = {(it["id"], u) for it in suite_items for u in it["source_urls"]}
+    counts = Counter((r.get("item_id"), r.get("requested_url")) for r in source.records)
+    if any(counts[key] != 1 for key in wanted):
+        return False
     for r in source.records:
-        if (r.get("item_id"), r.get("requested_url")) not in wanted or not r.get("ok"):
+        if (r.get("item_id"), r.get("requested_url")) not in wanted:
             continue
+        # Missing metadata (especially content_type) is not a recorded
+        # environment failure and can change the text seen on replay.
+        if not PrefetchRecord.__dataclass_fields__.keys() <= r.keys():
+            return False
+        if r["ok"] is False:
+            if r["error"] not in NETWORK_ERRORS or r["content_hash"] is not None:
+                return False
+            continue
+        if r["ok"] is not True or r["error"] is not None or not isinstance(r["truncated"], bool):
+            return False
         try:
-            body = read_snapshot(source.snapshots_dir, r.get("content_hash"))
+            body = read_snapshot(source.snapshots_dir, r["content_hash"])
         except OSError:
             return False
-        if sha256_ref(body) != r.get("content_hash"):
+        if len(body) != r["byte_length"] or sha256_ref(body) != r["content_hash"]:
             return False
     return True
 

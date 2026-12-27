@@ -12,6 +12,8 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 from tool_agent_eval import runner
 from tool_agent_eval.agent import MODEL_ENV
 from tool_agent_eval.grader import FAILURE_TYPES
@@ -456,6 +458,45 @@ def test_replay_manifest_missing_a_record_is_incomplete_even_if_unfetched(tmp_pa
     assert rc == 0, err
     report, _ = _report(tmp_path, summary["run_id"])
     assert report["comparison"]["invalid_reason"] == "incomplete_snapshot"
+
+
+@pytest.mark.parametrize("field", ["ok", "content_type", "byte_length", "truncated"])
+def test_incomplete_prefetch_record_is_not_attributable(tmp_path, field):
+    items = frozen_items()
+    base = _official(tmp_path, write_frozen_suite(tmp_path, items))
+    source = runner.load_replay(tmp_path / "runs", base)
+    del source.records[0][field]
+    assert not runner.replay_snapshot_complete(source, items)
+
+
+def test_inconsistent_prefetch_metadata_is_not_attributable(tmp_path):
+    items = frozen_items()
+    base = _official(tmp_path, write_frozen_suite(tmp_path, items))
+    source = runner.load_replay(tmp_path / "runs", base)
+    source.records[0]["byte_length"] += 1
+    assert not runner.replay_snapshot_complete(source, items)
+    source.records[0] = failed_prefetch("item-00", URL, "snapshot_missing").record.to_manifest()
+    assert not runner.replay_snapshot_complete(source, items)
+
+
+@pytest.mark.parametrize("key", ["run_id", "snapshot_source_run_id", "live_source", "item_id", "content_type", "error"])
+def test_malformed_manifest_stops_before_model(tmp_path, key):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    base = _official(tmp_path, suite)
+    path = tmp_path / "runs" / base / "manifest.json"
+    manifest = json.loads(path.read_bytes())
+    if key == "live_source":
+        report, _ = _report(tmp_path, base)
+        manifest["snapshot_source_run_id"] = report["snapshot_source_run_id"] = "different-run"
+        path.with_name("report.json").write_text(json.dumps(report), encoding="utf-8")
+    elif key in manifest:
+        manifest[key] = "different-run"
+    else:
+        manifest["records"][0][key] = ["bad type"]
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    rc, _, err, adapters = _run(tmp_path, ["--suite", str(suite), "--replay", base], prefetch_fn=NoPrefetch())
+    assert rc == 3 and "manifest" in err and not adapters[0].calls
+    assert _run_dirs(tmp_path) == [base] and _latest(tmp_path) == base + "\n"
 
 
 def test_recorded_environment_failure_keeps_replay_attributable(tmp_path):
