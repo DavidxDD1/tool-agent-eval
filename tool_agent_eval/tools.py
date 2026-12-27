@@ -174,14 +174,21 @@ _NUM_STRIP = re.compile("[" + re.escape(" ,_" + chr(0xA0) + chr(0x202F)) + "]")
 _NUM_FRAGMENT = re.compile(r"[0-9.]+")
 
 
-def _numeric_evidence_ok(evidence_norm: str, value: str) -> bool:
+def _numeric_evidence_ok(text_norm: str, evidence_norm: str, value: str) -> bool:
     target = parse_decimal(value)
     if target is None:
         return False
     compact = _NUM_STRIP.sub("", evidence_norm)
-    for frag in _NUM_FRAGMENT.findall(compact):  # maximal runs only
-        d = parse_decimal(frag)
-        if d is not None and exact(d) == exact(target):
+    for frag in _NUM_FRAGMENT.finditer(compact):
+        d = parse_decimal(frag.group())
+        if d is None or exact(d) != exact(target):
+            continue
+        # A maximal number in the quote can still be clipped in the source.
+        # Check both edges at the same occurrence of the whole quote. A final
+        # period only continues a decimal when another digit follows it.
+        left = r"(?<![0-9.])" if frag.start() == 0 else ""
+        right = r"(?![0-9]|\.[0-9])" if frag.end() == len(compact) else ""
+        if re.search(left + re.escape(evidence_norm) + right, text_norm):
             return True
     return False
 
@@ -312,7 +319,7 @@ class ItemTools:
             elif f["type"] == "string":
                 if normalize_ws(f["value"]) not in ev:
                     failed.append(f["name"])
-            elif not _numeric_evidence_ok(ev, f["value"]):
+            elif not _numeric_evidence_ok(text_norm, ev, f["value"]):
                 failed.append(f["name"])
         if failed:
             return _err("evidence_rejected", failed_fields=failed)

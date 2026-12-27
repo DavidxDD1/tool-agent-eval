@@ -354,10 +354,43 @@ def test_extract_numeric_thousands_separators(tools):
     assert tools.execute("extract_fields", args)["ok"] is True
 
 
-def test_extract_numeric_cannot_truncate_longer_digit_run(tools):
+@pytest.mark.parametrize("evidence", ["Population 12340", "Population 1234", "1234"])
+def test_extract_numeric_cannot_truncate_longer_digit_run(tools, evidence):
     tools.execute("fetch_url", {"url": URL_A})
-    args = {"source_id": "s1", "fields": [field("n", "integer", "1234", "Population 12340")]}
+    args = {"source_id": "s1", "fields": [field("n", "integer", "1234", evidence)]}
     assert tools.execute("extract_fields", args)["error"] == "evidence_rejected"
+
+
+@pytest.mark.parametrize(
+    "text, evidence, value, ok",
+    [
+        ("Stock 12340; reserve 1234", "Stock 1234", "1234", False),
+        ("Stock 12340 parts", "2340 parts", "2340", False),
+        ("12340 and 91234", "1234", "1234", False),
+        ("12340 and 1234", "1234", "1234", True),
+        ("12.75", "12", "12", False),
+        ("12.75", "75", "75", False),
+        ("12.75", ".75", "0.75", False),
+        ("12.75", "12.7", "12.7", False),
+        ("1 234.50", "1 234.5", "1234.5", False),
+        ("Value １２３４０", "Value 1234", "1234", False),
+        ("Stock 1234.", "1234", "1234", True),
+        ("1,234.50", "1,234.50", "1234.5", True),
+        ("12.75 14.25", "12.75", "12.750", True),
+        ("12.75 14.25", "14.25", "14.25", True),
+        ("12340 or 1234", "2340 or 1234", "2340", False),
+        ("12340 or 1234", "2340 or 1234", "1234", True),
+    ],
+)
+def test_extract_numeric_checks_source_boundaries(text, evidence, value, ok):
+    body = text.encode("utf-8")
+    tools = ItemTools(ITEM, LiveSnapshots([(record(URL_A, body), body)]))
+    tools.execute("fetch_url", {"url": URL_A})
+    args = {"source_id": "s1", "fields": [field("qty", "number", value, evidence)]}
+    result = tools.execute("extract_fields", args)
+    assert result["ok"] is ok
+    if not ok:
+        assert result == {"ok": False, "error": "evidence_rejected", "failed_fields": ["qty"]}
 
 
 def test_extract_numeric_decimal_equality(tools):
