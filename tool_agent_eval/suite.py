@@ -57,7 +57,7 @@ FIELD_TYPES = ("string", "integer", "number")
 METHODS = ("exact_match", "field_set", "numeric_tolerance", "rubric_checklist")
 CHECK_OPS = ("eq", "numeric_tolerance")
 MANDATORY_TOOLS = ("fetch_url", "extract_fields", "cite")
-# Characters dropped from numeric gold values before the leak check.
+# Grouping separators ignored in numeric leak checks.
 _LEAK_NUM_STRIP = re.compile("[ ," + chr(0xA0) + chr(0x202F) + "]")
 
 
@@ -333,7 +333,12 @@ def validate_item(item: Any, kind: str, where: str) -> None:
     _validate_scoring(item, kind, where, ftypes)
 
     # Answer leak check (EVAL_SPEC §2).
-    visible = [question, *descriptions]
+    # Compare like forms on both sides. Keep each visible field separate
+    # and preserve the original strings for the agent.
+    visible = {
+        numeric: [_leak_form(text, numeric) for text in (question, *descriptions)]
+        for numeric in (False, True)
+    }
     leak_values: list[tuple[str, bool]] = [
         (v, ftypes[k] in ("integer", "number")) for k, v in answer.items()
     ]
@@ -343,7 +348,7 @@ def validate_item(item: Any, kind: str, where: str) -> None:
         leak_values.append((v, parse_decimal(_leak_form(v, numeric=True)) is not None))
     for value, numeric in leak_values:
         probe = _leak_form(value, numeric)
-        if probe and any(probe in text for text in visible):
+        if probe and any(probe in text for text in visible[numeric]):
             _fail(where, "answer leak: a gold value appears in the question or a field description")
 
 

@@ -517,6 +517,24 @@ def test_leak_numeric_with_separators_in_gold(tmp_path):
     _rejects(tmp_path, it, match="answer leak")
 
 
+@pytest.mark.parametrize("visible", ["６３７８．１３７", "6,378.137", "6\u00a0378.137", "6\u202f378.137"])
+def test_numeric_leak_in_formatted_question(tmp_path, visible):
+    _rejects(tmp_path, item(question=f"Is the radius {visible} km?"), match="answer leak")
+
+
+def test_compatibility_characters_do_not_hide_answer_in_description(tmp_path):
+    it = item()
+    it["gold"]["extracted"]["reference"] = "ABC"
+    it["answer_fields"][0]["description"] = "Look for the code ＡＢＣ"
+    _rejects(tmp_path, it, match="answer leak")
+
+
+def test_leak_check_keeps_visible_fields_separate(tmp_path):
+    it = item(question="For table 6")
+    it["answer_fields"][0]["description"] = "378.137 units from a different example"
+    _load(tmp_path, [it])
+
+
 def test_leak_after_nfkc(tmp_path):
     it = item(allowed_tools=["fetch_url", "extract_fields", "cite"], require_tools=["fetch_url", "extract_fields", "cite"])
     it["answer_fields"] = [{"name": "s", "type": "string", "description": "d"}]
