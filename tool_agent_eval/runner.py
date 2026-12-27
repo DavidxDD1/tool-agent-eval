@@ -554,10 +554,17 @@ def main(
     err = err or sys.stderr
     runs_dir = Path(runs_dir)
 
+    def diagnostic(message: str) -> None:
+        try:
+            print(message, file=err)
+        except UnicodeEncodeError:
+            # Redirected output can use a legacy Windows code page.
+            print(message.encode("ascii", "backslashreplace").decode("ascii"), file=err)
+
     try:
         suite: Suite = load_suite(args.suite)
     except SuiteError as e:
-        print(f"suite validation failed: {e}", file=err)
+        diagnostic(f"suite validation failed: {e}")
         return 2
 
     items = suite.items
@@ -565,7 +572,7 @@ def main(
         known = {it["id"] for it in items}
         unknown = [i for i in args.item if i not in known]
         if unknown:
-            print(f"runner error: unknown item id(s) {unknown}", file=err)
+            diagnostic(f"runner error: unknown item id(s) {unknown}")
             return 3
         items = [it for it in items if it["id"] in set(args.item)]
 
@@ -578,7 +585,7 @@ def main(
         model = model_from_env(environ)
         adapter = (adapter_factory or default_adapter)(model, environ)
     except ConfigError as e:
-        print(f"configuration error: {e}", file=err)
+        diagnostic(f"configuration error: {e}")
         return 3
 
     try:
@@ -594,7 +601,7 @@ def main(
         else:
             baseline = None
     except RunnerError as e:
-        print(f"runner error: {e}", file=err)
+        diagnostic(f"runner error: {e}")
         return 3
 
     started = now()
@@ -603,7 +610,7 @@ def main(
     try:
         run_dir.mkdir(parents=True, exist_ok=False)
     except OSError as e:
-        print(f"runner error: cannot create run directory {run_dir}: {e}", file=err)
+        diagnostic(f"runner error: cannot create run directory {run_dir}: {e}")
         return 3
 
     if replay is None:
@@ -665,13 +672,13 @@ def main(
     try:
         _publish_reports(run_dir, report)
     except OSError as e:
-        print(f"runner error: cannot publish reports or LATEST for {run_dir}: {e}", file=err)
+        diagnostic(f"runner error: cannot publish reports or LATEST for {run_dir}: {e}")
         return 3
 
     if failure is not None:
-        print(f"runner error: {failure}", file=err)
+        diagnostic(f"runner error: {failure}")
         for line in failure_lines:
-            print(f"runner error: {line}", file=err)
+            diagnostic(f"runner error: {line}")
         return 3
 
     comparison = report["comparison"]
@@ -690,7 +697,8 @@ def main(
                 "report_json": str(run_dir / "report.json"),
                 "report_md": str(run_dir / "report.md"),
             },
-            ensure_ascii=False,
+            # Paths must round-trip through the console after publication.
+            ensure_ascii=True,
             indent=2,
         ),
         file=out,

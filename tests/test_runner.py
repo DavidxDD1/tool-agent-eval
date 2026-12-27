@@ -71,6 +71,27 @@ def test_replay_help_discloses_model_calls_and_cost(capsys):
     assert "--replay" in help_text and "model calls may incur charges" in help_text
 
 
+@pytest.mark.parametrize("unknown", [False, True])
+def test_narrow_console_does_not_lose_the_exit_code_or_report_path(tmp_path, unknown):
+    suite = write_suite(tmp_path, [item()])
+    runs = tmp_path / "结果\U0001f4be" / "runs"
+    argv = ["--suite", str(suite)]
+    if unknown:
+        argv += ["--item", "调试\U0001f4be"]
+    with io.TextIOWrapper(io.BytesIO(), encoding="ascii") as stream:
+        rc = runner.main(
+            argv, environ=ENV, adapter_factory=lambda m, e: ScriptedAdapter(GOOD_SCRIPT),
+            prefetch_fn=FakePrefetch(), runs_dir=runs, out=stream, err=stream,
+        )
+        stream.seek(0)
+        if unknown:
+            assert rc == 3 and "unknown item" in stream.read() and not runs.exists()
+        else:
+            summary = json.load(stream)
+            assert rc == 0 and Path(summary["report_json"]) == runs / summary["run_id"] / "report.json"
+            assert Path(summary["report_json"]).is_file()
+
+
 def test_dev_run_end_to_end(tmp_path):
     suite = write_suite(tmp_path, [item()])
     fetch = FakePrefetch()
