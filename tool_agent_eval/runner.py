@@ -179,8 +179,42 @@ def _read_json(path: Path) -> Any:
     return decode_json(path.read_text(encoding="utf-8"))
 
 
+def _matches_summary(row: dict[str, Any], spec: Mapping[str, Any]) -> bool:
+    """Check only what can be recomputed from the same suite and public fields."""
+    calls, signals = row["tool_calls"], row["signals"]
+    has_final = row["final_fields"] is not None
+    if type(signals.get("timeout")) is not bool or (has_final and signals["timeout"]):
+        return False
+    last_tool_step = LIMITS["max_steps"] - (1 if has_final else 0)
+    previous = 0
+    for call in calls:
+        if not isinstance(call, dict) or set(call) != {"step", "name", "ok", "error"}:
+            return False
+        if type(call["step"]) is not int or not previous < call["step"] <= last_tool_step:
+            return False
+        previous = call["step"]
+        if call["ok"] is not (call["error"] is None) or not isinstance(call["error"], str | None):
+            return False
+    if len(row["citations"]) != sum(c["name"] == "cite" and c["ok"] for c in calls):
+        return False
+    check = grade(spec, row["final_fields"], calls)
+    if check.value_score != row["value_score"]:
+        return False
+    for key in ("disallowed_calls", "fetch_errors", "citation_ok", "required_tools_ok"):
+        if type(signals.get(key)) is not type(check.signals[key]) or signals[key] != check.signals[key]:
+            return False
+    # Only direct answers have all pass conditions visible. For computed
+    # answers the saved calls omit calculation outputs, so a correct final
+    # value may still legitimately have failed.
+    if "calculate" not in spec["require_tools"]:
+        return row["pass"] is check.passed
+    return not row["pass"] or (
+        signals["citation_ok"] and signals["required_tools_ok"] and not signals["disallowed_calls"]
+    )
+
+
 def _usable_evidence(row: dict[str, Any], spec: Mapping[str, Any] | None) -> bool:
-    """Check internal consistency without re-grading a trace that omits tool outputs."""
+    """Check internal consistency before comparing a saved item."""
     if not set(ITEM_KEYS).issubset(row) or not isinstance(row["signals"], dict):
         return False
     score = row["signals"].get("value_score")
@@ -197,6 +231,8 @@ def _usable_evidence(row: dict[str, Any], spec: Mapping[str, Any] | None) -> boo
     elif not isinstance(fields, dict):
         return False
     elif spec is not None and not final_is_valid(fields, [f["name"] for f in spec["answer_fields"]]):
+        return False
+    if spec is not None and not _matches_summary(row, spec):
         return False
     urls = set()
     for ref in row["content_hashes"]:

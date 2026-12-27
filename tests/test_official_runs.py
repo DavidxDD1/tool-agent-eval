@@ -688,12 +688,15 @@ def test_unreadable_baseline_exits_3_before_run_dir(tmp_path):
     "item", "duplicate", "pass", "rate", "taxonomy", "bool_count", "json", "null",
     "conflicting_keys", "surrogate", "non_finite", "too_deep",
     "no_final", "no_trace", "no_refs", "duplicate_ref", "other_url", "conflicting_score", "below_threshold",
+    "changed_answer", "stale_score", "empty_trace", "lost_citation", "stale_signal",
+    "bad_call", "bad_error", "bad_step", "timed_out_final",
 ])
 def test_corrupt_comparison_input_stops_before_paid_work(tmp_path, flag, problem):
     suite = write_frozen_suite(tmp_path, frozen_items())
     base = _official(tmp_path, suite)
     path = tmp_path / "runs" / base / "report.json"
     data = json.loads(path.read_bytes())
+    first = data["items"][0]
     if problem == "item":
         data["items"][0] = None
     elif problem == "duplicate":
@@ -721,6 +724,29 @@ def test_corrupt_comparison_input_stops_before_paid_work(tmp_path, flag, problem
     elif problem == "below_threshold":
         data["items"][0]["signals"]["value_score"] = data["items"][0]["value_score"] = 0.5
         data.update(runner.totals(data["items"]))
+    elif problem == "changed_answer":
+        first["final_fields"]["radius_km"] = "12"
+    elif problem == "stale_score":
+        # The answers are unchanged. Lowering both scores and recalculating
+        # totals used to manufacture a one-item gain on identical replies.
+        first["signals"]["value_score"] = first["value_score"] = 0
+        first.update({"pass": False, "failure_type": "wrong_answer"})
+        data.update(runner.totals(data["items"]))
+    elif problem == "empty_trace":
+        first["tool_calls"] = []
+        first["citations"] = []
+    elif problem == "lost_citation":
+        first["citations"] = []
+    elif problem == "stale_signal":
+        first["signals"]["fetch_errors"] = 1
+    elif problem == "bad_call":
+        first["tool_calls"][0] = None
+    elif problem == "bad_error":
+        first["tool_calls"][0].update(ok=False, error=[])
+    elif problem == "bad_step":
+        first["tool_calls"][-1]["step"] = data["limits"]["max_steps"]  # no step left for final
+    elif problem == "timed_out_final":
+        first["signals"]["timeout"] = True
     body = {"json": "{", "null": "null"}.get(problem, json.dumps(data))
     if problem == "conflicting_keys":
         body = '{"official": false,' + body[1:]
@@ -737,6 +763,39 @@ def test_corrupt_comparison_input_stops_before_paid_work(tmp_path, flag, problem
     assert rc == 3 and summary is None and "report" in err
     assert not fetch.calls and not adapters[0].calls
     assert _run_dirs(tmp_path) == [base] and _latest(tmp_path) == base + "\n"
+
+
+def test_direct_answer_cannot_be_marked_wrong_to_inflate_a_later_gain(tmp_path):
+    task = item(question="What radius does the page give?")
+    task["require_tools"].remove("calculate")
+    task["answer_fields"].pop()
+    task["gold"] = {"answer": {"radius_km": "6378.137"}}
+    suite = write_suite(tmp_path, [task])
+    script = [GOOD_SCRIPT[0], GOOD_SCRIPT[1], GOOD_SCRIPT[3], {"type": "final", "fields": {"radius_km": "6378.137"}}]
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite)], script)
+    assert rc == 0 and summary["n_passed"] == 1, err
+    rid = summary["run_id"]
+    saved, _ = _report(tmp_path, rid)
+    saved["items"][0].update({"pass": False, "failure_type": "wrong_answer"})
+    saved.update(runner.totals(saved["items"]))
+    (tmp_path / "runs" / rid / "report.json").write_text(json.dumps(saved), encoding="utf-8")
+    rc, _, _, adapters = _run(tmp_path, ["--suite", str(suite), "--replay", rid], script, NoPrefetch())
+    assert rc == 3 and not adapters[0].calls
+
+
+def test_replay_keeps_real_failure_when_calculation_output_was_omitted(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    # The final answer matches gold, but the calculator returned another
+    # value. Published call summaries intentionally omit the result (§7.3).
+    first = list(GOOD_SCRIPT)
+    first[2] = dict(first[2], arguments={"expression": "2+3"})
+    base = _official(tmp_path, suite, replies=first + GOOD_SCRIPT * (N - 1))
+    failed = _report(tmp_path, base)[0]["items"][0]
+    assert not failed["pass"] and failed["value_score"] == 1
+    rc, replay, err, _ = _run(tmp_path, ["--suite", str(suite), "--replay", base], prefetch_fn=NoPrefetch())
+    assert rc == 0, err
+    comparison = _report(tmp_path, replay["run_id"])[0]["comparison"]
+    assert comparison["agent_delta_valid"] and comparison["newly_passed"] == [failed["id"]]
 
 
 def test_explicit_copy_cannot_disagree_with_the_replayed_run(tmp_path):
