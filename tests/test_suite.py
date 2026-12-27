@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 from pathlib import Path
 
@@ -10,7 +9,7 @@ import pytest
 
 from tool_agent_eval.suite import SuiteError, load_dev_set, load_suite
 
-from agent_fakes import ITEM, item, write_suite
+from agent_fakes import item, write_suite
 
 REPO = Path(__file__).resolve().parents[1]
 
