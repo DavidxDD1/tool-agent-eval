@@ -43,6 +43,7 @@ cite
 RULES
 - Base every answer on the fetched "text". Do not answer from memory, and do not fetch or invent URLs outside "source_urls".
 - Fetch the source first, then record the values you rely on with extract_fields, copying evidence from the text.
+- For an integer or number in extract_fields, copy only the complete number as printed into "evidence", including its sign, decimal part and internal grouping separators. Leave out labels, units and neighboring numbers.
 - A field with "computed": true must come from calculate: compute it from the extracted inputs and put a successful calculate "result" in the final answer. Do not call calculate when it is not in "allowed_tools".
 - Cite at least one piece of evidence with cite before the final answer; citing the evidence for each answer field is better.
 - Follow the question's instructions about which value to read and how to write it.
