@@ -14,6 +14,7 @@ from tool_agent_eval.tools import (
     LiveSnapshots,
     PrefetchRecord,
     ReplaySnapshots,
+    _snapshot_directory,
     calculate,
     sha256_ref,
     write_snapshot,
@@ -258,9 +259,15 @@ def test_long_checkout_path_preserves_snapshot_hash_and_replay(tmp_path, suffix)
     rec = record(URL_A, PAGE_A)
     assert len(str(folder / rec.content_hash).encode("utf-16-le")) // 2 > 260
     assert write_snapshot(folder, PAGE_A) == rec.content_hash
-    tools = ItemTools(ITEM, ReplaySnapshots([rec.to_manifest()], folder))
-    result = tools.execute("fetch_url", {"url": URL_A})
-    assert result["ok"] and result["content_hash"] == rec.content_hash
+    stored, = _snapshot_directory(folder).iterdir()
+    try:
+        assert stored.read_bytes() == PAGE_A
+        tools = ItemTools(ITEM, ReplaySnapshots([rec.to_manifest()], folder))
+        result = tools.execute("fetch_url", {"url": URL_A})
+        assert result["ok"] and result["content_hash"] == rec.content_hash
+    finally:
+        # Ordinary temp cleanup can miss this file on Windows without long-path support.
+        stored.unlink()
 
 
 def test_replay_hash_mismatch(tmp_path):
