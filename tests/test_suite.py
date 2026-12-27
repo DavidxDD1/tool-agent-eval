@@ -42,6 +42,12 @@ def test_repo_dev_file_loads_with_sha():
     assert s.version and s.id
 
 
+def test_repo_frozen_v1_matches_pinned_bytes():
+    suite = load_suite(REPO / "eval" / "frozen" / "v1.0.0.yaml")
+    assert (suite.id, suite.version, suite.frozen, len(suite.items)) == ("frozen-v1", "1.0.0", True, 20)
+    assert suite.sha256 == "sha256:21bef0f6e9d027d9d17263890f572f1ec05d0ec3a52f7fdc5ac1a9bca8e94581"
+
+
 def test_valid_fixture_loads(tmp_path):
     s = _load(tmp_path, [item()])
     assert [it["id"] for it in s.items] == ["dev-sample-item"]

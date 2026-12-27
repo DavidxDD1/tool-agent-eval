@@ -1,0 +1,2 @@
+# Replay compares the exact committed bytes, including line endings.
+/eval/frozen/v1.0.0.yaml -text
