@@ -18,6 +18,7 @@ from tool_agent_eval import runner
 from tool_agent_eval.agent import MODEL_ENV
 from tool_agent_eval.grader import FAILURE_TYPES
 from tool_agent_eval.report import COMPARISON_SENTENCES, ITEM_KEYS, UNOFFICIAL_SENTENCE
+from tool_agent_eval.tools import _snapshot_directory
 
 from agent_fakes import (
     GOOD_SCRIPT,
@@ -522,10 +523,15 @@ def test_replay_after_suite_bytes_changed_is_hash_mismatch(tmp_path):
     assert _comparison_section(md) == "套件版本号相同但文件内容已变，不计算成功率差值。"
 
 
+def _fixture_bodies(tmp_path, base):
+    directory = tmp_path / "runs" / base / "snapshots"
+    return _snapshot_directory(directory).iterdir()
+
+
 def test_replay_with_missing_snapshot_body(tmp_path):
     suite = write_frozen_suite(tmp_path, frozen_items())
     base = _official(tmp_path, suite)
-    for f in (tmp_path / "runs" / base / "snapshots").iterdir():
+    for f in _fixture_bodies(tmp_path, base):
         f.unlink()
     replies = [GOOD_SCRIPT[0], WRONG_FINAL] * N
     rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite), "--replay", base], replies, NoPrefetch())
@@ -544,7 +550,7 @@ def test_replay_with_missing_snapshot_body(tmp_path):
 def test_replay_with_tampered_snapshot_is_mismatch(tmp_path):
     suite = write_frozen_suite(tmp_path, frozen_items())
     base = _official(tmp_path, suite)
-    for f in (tmp_path / "runs" / base / "snapshots").iterdir():
+    for f in _fixture_bodies(tmp_path, base):
         f.write_bytes(b"tampered")
     replies = [GOOD_SCRIPT[0], WRONG_FINAL] * N
     rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite), "--replay", base], replies, NoPrefetch())

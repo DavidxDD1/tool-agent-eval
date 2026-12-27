@@ -133,10 +133,25 @@ def _snapshot_names(ref: str) -> tuple[str, str]:
     return (portable, ref) if os.name == "nt" else (ref, portable)
 
 
+def _snapshot_directory(directory: Path) -> Path:
+    """Keep the entire digest on Windows even in a deeply nested checkout."""
+    if os.name != "nt":
+        return directory
+    # The extended path prefix requires an absolute, normalized path. Use it
+    # consistently rather than estimating a UTF-16 limit from Python len().
+    absolute = os.path.abspath(directory)
+    if absolute.startswith("\\\\?\\"):
+        return Path(absolute)
+    if absolute.startswith("\\\\"):
+        absolute = "UNC\\" + absolute[2:]
+    return Path("\\\\?\\" + absolute)
+
+
 def read_snapshot(directory: Path, ref: str | None) -> bytes:
     """Read native files first, then legacy NTFS streams or copied Windows files."""
     if not isinstance(ref, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", ref):
         raise FileNotFoundError("invalid snapshot reference")
+    directory = _snapshot_directory(directory)
     native, alternate = _snapshot_names(ref)
     try:
         return (directory / native).read_bytes()
@@ -147,7 +162,7 @@ def read_snapshot(directory: Path, ref: str | None) -> bytes:
 def write_snapshot(snapshots_dir: str | Path, body: bytes) -> str:
     """Store bytes as ``snapshots/<content_hash>`` and return the hash."""
     ref = sha256_ref(body)
-    d = Path(snapshots_dir)
+    d = _snapshot_directory(Path(snapshots_dir))
     d.mkdir(parents=True, exist_ok=True)
     (d / _snapshot_names(ref)[0]).write_bytes(body)
     return ref

@@ -251,6 +251,18 @@ def test_replay_original_and_windows_snapshot_names(tmp_path, separator):
     assert ReplaySnapshots([rec.to_manifest()], tmp_path).body(rec) == PAGE_A
 
 
+@pytest.mark.parametrize("suffix", ["x" * 14, "\U0001f4c2" * 7], ids=["ascii", "non-bmp"])
+def test_long_checkout_path_preserves_snapshot_hash_and_replay(tmp_path, suffix):
+    # The folder itself fits MAX_PATH, but appending the full digest does not.
+    folder = tmp_path / ("d" * max(1, 175 - len(str(tmp_path))) + suffix)
+    rec = record(URL_A, PAGE_A)
+    assert len(str(folder / rec.content_hash).encode("utf-16-le")) // 2 > 260
+    assert write_snapshot(folder, PAGE_A) == rec.content_hash
+    tools = ItemTools(ITEM, ReplaySnapshots([rec.to_manifest()], folder))
+    result = tools.execute("fetch_url", {"url": URL_A})
+    assert result["ok"] and result["content_hash"] == rec.content_hash
+
+
 def test_replay_hash_mismatch(tmp_path):
     rec = record(URL_A, PAGE_A)
     (tmp_path / rec.content_hash).write_bytes(PAGE_A + b"tampered")

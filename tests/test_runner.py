@@ -13,7 +13,7 @@ import pytest
 
 from tool_agent_eval import runner
 from tool_agent_eval.agent import MODEL_ENV, ConfigError, default_adapter
-from tool_agent_eval.tools import sha256_ref
+from tool_agent_eval.tools import read_snapshot, sha256_ref
 
 from agent_fakes import (
     GOOD_SCRIPT,
@@ -93,7 +93,7 @@ def test_dev_run_end_to_end(tmp_path):
     assert set(rec) == {"item_id", "requested_url", "ok", "error", "final_url", "content_type",
                         "content_hash", "byte_length", "truncated"}
     (snapshot,) = (run_dir / "snapshots").iterdir()
-    assert snapshot.read_bytes() == PAGE
+    assert read_snapshot(snapshot.parent, rec["content_hash"]) == PAGE
     assert rec["content_hash"] == sha256_ref(PAGE)
     assert snapshot.name == (rec["content_hash"].replace(":", "-") if os.name == "nt" else rec["content_hash"])
     assert not (tmp_path / "runs" / "LATEST").exists()
