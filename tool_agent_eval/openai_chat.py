@@ -82,6 +82,7 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from .agent import (
+    MODEL_ENV,
     TEMPERATURE,
     AdapterError,
     AdapterReadTimeout,
@@ -450,7 +451,12 @@ def urllib_transport(url: str, headers: Mapping[str, str], body: bytes, timeout:
     (``RemoteDisconnected`` after sending, ``IncompleteRead``, a refused
     connection or tunnel, DNS and TLS errors, ...) propagate unchanged.
     """
-    req = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
+    req = urllib.request.Request(url, data=body, method="POST")
+    for name, value in headers.items():
+        if name.lower() == "authorization":
+            req.add_unredirected_header(name, value)
+        else:
+            req.add_header(name, value)
     try:
         with _open(req, timeout) as resp:
             return resp.status, resp.read()
@@ -717,7 +723,15 @@ class OpenAIChatAdapter:
         message = choices[0].get("message")
         if not isinstance(message, dict):
             raise AdapterError("chat completions response has no message")
-        return reply_text(message)
+        text = reply_text(message)
+        # A gateway can echo credentials even on HTTP 200. Block the reply
+        # before a later request or a final field can persist it. Check the
+        # decoded object too when JSON escapes could conceal the literal key.
+        if self._api_key and (
+            self._api_key in text or ("\\" in text and self._api_key in str(parse_reply(text)))
+        ):
+            raise AdapterError("chat completions response contains the configured credential")
+        return text
 
 
 class _Transient(Exception):
@@ -772,7 +786,15 @@ def adapter_from_env(model: str, environ: Mapping[str, str]) -> OpenAIChatAdapte
     if not api_key:
         raise ConfigError(f"{API_KEY_ENV} is not set; the production chat adapter needs it")
     base_url = (environ.get(BASE_URL_ENV) or "").strip() or DEFAULT_BASE_URL
-    parts = urlsplit(base_url)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
+    if api_key in model:
+        raise ConfigError(f"{MODEL_ENV} must not contain the configured credential")
+    try:
+        parts = urlsplit(base_url)
+        valid = parts.scheme in ("http", "https") and parts.hostname and parts.port != 0
+    except ValueError:  # malformed IPv6 or port; never print the supplied URL
+        valid = False
+    if not valid:
         raise ConfigError(f"{BASE_URL_ENV} must be an http(s) URL")
+    if api_key in base_url:
+        raise ConfigError(f"{BASE_URL_ENV} must not contain the configured credential")
     return OpenAIChatAdapter(model, api_key, base_url)
