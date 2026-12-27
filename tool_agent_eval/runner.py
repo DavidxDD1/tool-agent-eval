@@ -45,8 +45,10 @@ import json
 import os
 import secrets
 import sys
+import tempfile
 import time
 from collections import Counter
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -106,14 +108,54 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
+def _json_text(data: Any) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+
 def _write_json(path: Path, data: Any) -> None:
-    _write_atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-
-
-def _write_atomic(path: Path, text: str) -> None:
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(_json_text(data), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        with suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _publish_reports(run_dir: Path, report: dict[str, Any]) -> None:
+    """Publish both reports before LATEST, with per-run staging and rollback."""
+    with tempfile.TemporaryDirectory(dir=run_dir, ignore_cleanup_errors=True) as tmp:
+        staging = Path(tmp)
+
+        def stage(name: str, data: dict[str, Any]) -> None:
+            (staging / f"{name}.json").write_text(_json_text(data), encoding="utf-8")
+            (staging / f"{name}.md").write_text(render_markdown(data), encoding="utf-8")
+
+        # Reserve a diagnostic copy before exposing any official files. Even
+        # a later disk-full error then needs only renames, not new writes.
+        if report["complete"]:
+            stage("partial", dict(report, official=False, complete=False))
+        try:
+            stage("report", report)
+            if report["official"]:
+                (staging / LATEST).write_text(report["run_id"] + "\n", encoding="utf-8")
+            for name in ("report.json", "report.md"):
+                os.replace(staging / name, run_dir / name)
+            if report["official"]:
+                os.replace(staging / LATEST, run_dir.parent / LATEST)
+        except OSError as error:
+            unconfirmed = []
+            if report["complete"]:
+                for suffix in ("json", "md"):
+                    dest = run_dir / f"report.{suffix}"
+                    try:
+                        os.replace(staging / f"partial.{suffix}", dest)
+                    except OSError:
+                        unconfirmed.append(dest.name)
+            if unconfirmed:
+                raise OSError(f"{error}; do not use unconfirmed {', '.join(unconfirmed)}") from error
+            raise
 
 
 # --------------------------------------------------------------------------
@@ -573,10 +615,9 @@ def main(
         snapshot_complete=snapshot_complete,
     )
     try:
-        _write_json(run_dir / "report.json", report)
-        (run_dir / "report.md").write_text(render_markdown(report), encoding="utf-8")
+        _publish_reports(run_dir, report)
     except OSError as e:
-        print(f"runner error: cannot write reports in {run_dir}: {e}", file=err)
+        print(f"runner error: cannot publish reports or LATEST for {run_dir}: {e}", file=err)
         return 3
 
     if failure is not None:
@@ -584,13 +625,6 @@ def main(
         for line in failure_lines:
             print(f"runner error: {line}", file=err)
         return 3
-
-    if official and complete:
-        try:
-            _write_atomic(runs_dir / LATEST, run_id + "\n")
-        except OSError as e:
-            print(f"runner error: cannot update {runs_dir / LATEST}: {e}", file=err)
-            return 3
 
     comparison = report["comparison"]
     print(

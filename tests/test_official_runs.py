@@ -242,6 +242,57 @@ def test_snapshot_write_failure_is_runner_error(tmp_path, monkeypatch):
     assert not adapters[0].calls and _latest(tmp_path) is None
 
 
+@pytest.mark.parametrize("blocked", ["report.json", "report.md", "LATEST"])
+def test_failed_publication_does_not_leave_an_official_result(tmp_path, monkeypatch, blocked):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    base = _official(tmp_path, suite)
+    replace = runner.os.replace
+
+    def fail_one_target(src, dst):
+        if Path(dst).name == blocked:
+            raise OSError("target unavailable")
+        replace(src, dst)
+
+    monkeypatch.setattr(runner.os, "replace", fail_one_target)
+    rc, summary, err, _ = _run(tmp_path, ["--suite", str(suite)])
+    assert rc == 3 and summary is None and "target unavailable" in err
+    assert _latest(tmp_path) == base + "\n" and _report(tmp_path, base)[0]["official"]
+    (rid,) = set(_run_dirs(tmp_path)) - {base}
+    folder = tmp_path / "runs" / rid
+    assert len(json.loads((folder / "manifest.json").read_bytes())["records"]) == N
+    if blocked != "report.json":
+        data = json.loads((folder / "report.json").read_bytes())
+        assert data["official"] is False and data["complete"] is False and len(data["items"]) == N
+    if blocked != "report.md":
+        assert UNOFFICIAL_SENTENCE in (folder / "report.md").read_text(encoding="utf-8")
+    assert not list((tmp_path / "runs").rglob("*.tmp"))
+
+
+def test_publishing_latest_does_not_reuse_a_shared_temporary_file(tmp_path):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    other = tmp_path / "runs" / "LATEST.tmp"
+    other.parent.mkdir()
+    other.write_bytes(b"another writer")
+    current = _official(tmp_path, suite)
+    assert _latest(tmp_path) == current + "\n"
+    assert other.read_bytes() == b"another writer"
+
+
+def test_secondary_write_failure_warns_about_unconfirmed_report(tmp_path, monkeypatch):
+    suite = write_frozen_suite(tmp_path, frozen_items())
+    replace = runner.os.replace
+
+    def lose_write_access(src, dst):
+        if Path(dst).name == "LATEST" or Path(src).name == "partial.json":
+            raise OSError("write access lost")
+        replace(src, dst)
+
+    monkeypatch.setattr(runner.os, "replace", lose_write_access)
+    rc, _, err, _ = _run(tmp_path, ["--suite", str(suite)])
+    assert rc == 3 and "write access lost" in err and _latest(tmp_path) is None
+    assert "do not use" in err and "report.json" in err
+
+
 def test_existing_run_directory_is_not_overwritten(tmp_path, monkeypatch):
     suite = write_frozen_suite(tmp_path, frozen_items())
     monkeypatch.setattr(runner, "new_run_id", lambda version, now=None: "20270108T010203Z-1.0.0-a1b2c3d4")
