@@ -599,6 +599,10 @@ class FakeSock:
 
 
 class FakeContext:
+    # HTTPSConnection also reads these attributes on Python 3.11.
+    verify_mode = ssl.CERT_REQUIRED
+    check_hostname = True
+
     def __init__(self, tls_sock=None, error=None):
         self.tls_sock = tls_sock
         self.error = error

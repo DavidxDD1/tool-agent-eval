@@ -1263,7 +1263,8 @@ def test_urllib_proxy_closing_the_tunnel_without_a_response_is_transient(monkeyp
     assert isinstance(e, TransientConnectionError) and e.kind == "pre_send_close"
     assert "RemoteDisconnected" in str(e)
     assert net.addresses == [("proxy.example.invalid", 3128)] and net.handshakes == []
-    assert sock.sent.startswith(b"CONNECT api.openai.com:443 HTTP/1.1\r\n")
+    # http.client uses HTTP/1.0 for CONNECT on 3.11 and HTTP/1.1 from 3.12.
+    assert sock.sent.startswith((b"CONNECT api.openai.com:443 HTTP/1.0\r\n", b"CONNECT api.openai.com:443 HTTP/1.1\r\n"))
     assert b"POST" not in sock.sent  # the origin request was never sent
 
 
