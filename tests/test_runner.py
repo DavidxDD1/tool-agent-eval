@@ -63,6 +63,14 @@ def _report(tmp_path):
     return json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
 
 
+def test_replay_help_discloses_model_calls_and_cost(capsys):
+    with pytest.raises(SystemExit) as done:
+        runner.main(["--help"])
+    assert done.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "--replay" in help_text and "model calls may incur charges" in help_text
+
+
 def test_dev_run_end_to_end(tmp_path):
     suite = write_suite(tmp_path, [item()])
     fetch = FakePrefetch()

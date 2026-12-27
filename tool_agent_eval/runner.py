@@ -4,7 +4,7 @@ This is the only evaluation entry (REQUIREMENTS §7.1). Comparison and replay
 are options of the same command:
 
 - ``--baseline runs/<run_id>/report.json``: compare against that report.
-- ``--replay <run_id>``: no network. ``fetch_url`` reads only the prefetch
+- ``--replay <run_id>``: model calls still run. ``fetch_url`` reads only the prefetch
   records of that run and the snapshot bytes of its ``snapshot_source_run_id``
   (§7.2). Without ``--baseline`` the replayed run is the baseline.
 - ``--item <id>`` (repeatable): debug filter; the run is then not official.
@@ -104,7 +104,10 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--suite", required=True, help="eval/frozen/v<version>.yaml (official) or eval/dev/<name>.yaml")
     p.add_argument("--item", action="append", default=[], help="run only this item id (debug filter; not official)")
     p.add_argument("--baseline", help="compare against this runs/<run_id>/report.json")
-    p.add_argument("--replay", metavar="RUN_ID", help="replay the prefetch snapshots of runs/<RUN_ID>; no network")
+    p.add_argument(
+        "--replay", metavar="RUN_ID",
+        help="reuse saved pages without refetching them. New model calls may incur charges.",
+    )
     return p
 
 
@@ -479,7 +482,7 @@ def replay_item(
     snapshots: ReplaySnapshots,
     clock: Callable[[], float],
 ) -> dict[str, Any]:
-    """Replay: no prefetch, no network; ``fetch_url`` reads the source snapshots."""
+    """Replay the stored pages while running the agent with its normal model adapter."""
     tools = ItemTools(item, snapshots)
     records = [snapshots.record(item["id"], url) for url in item["source_urls"]]
     return _grade_item(item, tools, adapter, clock, records)
