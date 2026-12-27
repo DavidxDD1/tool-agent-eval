@@ -97,6 +97,30 @@ def test_not_utf8(tmp_path):
         load_suite(d / "bad.yaml")
 
 
+@pytest.mark.parametrize("raw", [
+    'x: !!bool invalid', r'x: "\UFFFFFFFF"', 'x: ' + '[' * 1200 + '0' + ']' * 1200,
+], ids=["invalid-tag", "invalid-codepoint", "too-deep"])
+def test_parse_failure_is_always_a_suite_error(tmp_path, raw):
+    path = write_suite(tmp_path, [item()])
+    path.write_text(raw, encoding="utf-8")
+    with pytest.raises(SuiteError, match="cannot parse"):
+        load_suite(path)
+
+
+@pytest.mark.parametrize("suffix", ["\U0001f4be", "\ud800", "\udfff"], ids=["pair", "high", "low"])
+def test_json_unicode_escapes_are_decoded_before_validation(tmp_path, suffix):
+    path = write_suite(tmp_path, [item()])
+    data = json.loads(path.read_bytes())
+    question = data["items"][0]["question"] + suffix
+    data["items"][0]["question"] = question
+    path.write_text(json.dumps(data, ensure_ascii=True), encoding="utf-8")
+    if suffix == "\U0001f4be":
+        assert load_suite(path).items[0]["question"] == question
+    else:
+        with pytest.raises(SuiteError):
+            load_suite(path)
+
+
 @pytest.mark.parametrize("key", ["id", "question", "source_urls", "allowed_tools", "answer_fields", "gold", "scoring", "require_tools"])
 def test_missing_required_item_field(tmp_path, key):
     it = item()
@@ -121,12 +145,12 @@ def test_dev_rejects_frozen_true(tmp_path):
     _rejects(tmp_path, item(), match="frozen: false", frozen=True)
 
 
-@pytest.mark.parametrize("suite_id", ["Dev", "dev_set", "", "x" * 65])
+@pytest.mark.parametrize("suite_id", ["Dev", "dev_set", "", "x" * 65, "dev\n"])
 def test_dev_suite_id_rules(tmp_path, suite_id):
     _rejects(tmp_path, item(), match="dev suite id", id=suite_id)
 
 
-@pytest.mark.parametrize("version", ["1.0", "v1.0.0", "01.0.0", 1])
+@pytest.mark.parametrize("version", ["1.0", "v1.0.0", "01.0.0", 1, "1.0.0\n", "1.2.3９"])
 def test_version_must_be_semver(tmp_path, version):
     _rejects(tmp_path, item(), match="semantic version", version=version)
 
@@ -236,7 +260,7 @@ def test_example_false_allowed(tmp_path):
     _load(tmp_path, [item(example=False)])
 
 
-@pytest.mark.parametrize("bad_id", ["Dev-x", "dev--x", "-dev", "dev_x", "", "a" * 65, 7])
+@pytest.mark.parametrize("bad_id", ["Dev-x", "dev--x", "-dev", "dev_x", "", "a" * 65, 7, "dev-x\n"])
 def test_item_id_regex(tmp_path, bad_id):
     _rejects(tmp_path, item(id=bad_id), match="id must match")
 
@@ -260,6 +284,9 @@ def test_question_length(tmp_path, q):
         ("/relative/path", "https"),
         ("https://example.org/" + "a" * 500, "500"),
         ("https://example.org:99999/", "parsed"),
+        (" https://example.org/a", "whitespace"),
+        ("https://exam ple.org/a", "whitespace"),
+        ("https://example.org/a\tb", "whitespace"),
     ],
 )
 def test_source_url_rules(tmp_path, url, match):
@@ -304,6 +331,7 @@ def test_require_tools_must_be_subset_and_include_mandatory(tmp_path):
         ([], "1-8"),
         ([{"name": f"f{i}", "type": "string", "description": "d"} for i in range(9)], "1-8"),
         ([{"name": "Bad", "type": "string", "description": "d"}], "name must match"),
+        ([{"name": "a\n", "type": "string", "description": "d"}], "name must match"),
         ([{"name": "a", "type": "string", "description": "d"}, {"name": "a", "type": "string", "description": "d"}], "duplicate"),
         ([{"name": "a", "type": "float", "description": "d"}], "type must be"),
         ([{"name": "a", "type": "string", "description": ""}], "description"),
@@ -333,6 +361,7 @@ def test_gold_answer_keys_must_match_fields(tmp_path):
     [
         ("integer", "1.0"), ("integer", "+1"), ("integer", "01"), ("integer", "1e3"), ("integer", 12),
         ("number", "1.50"), ("number", "1."), ("number", "1e3"), ("number", "-0.0"), ("number", ".5"),
+        ("integer", "3\n"), ("number", "3.5\n"),
         ("string", ""), ("string", "x" * 401), ("string", "   "),
     ],
 )
@@ -445,6 +474,12 @@ def test_rubric_valid(tmp_path):
         {"id": "r", "field": "radius_km", "op": "eq"},
         {"id": "d", "field": "diameter_km", "op": "numeric_tolerance", "absolute": "0.001"},
     ])])
+
+
+@pytest.mark.parametrize("field", [[], {}])
+def test_rubric_field_must_be_a_name(tmp_path, field):
+    checks = [{"id": "r", "field": field, "op": "eq"}, {"id": "d", "field": "diameter_km", "op": "eq"}]
+    _rejects(tmp_path, _rubric(checks), match="field must be an answer field")
 
 
 @pytest.mark.parametrize(

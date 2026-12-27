@@ -25,6 +25,7 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from ruamel.yaml import YAML
+from ruamel.yaml.constructor import SafeConstructor
 from ruamel.yaml.error import YAMLError
 
 from .decimals import exact, parse_decimal
@@ -44,7 +45,8 @@ CHECK_ID_RE = FIELD_NAME_RE
 SEMVER_RE = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
     r"(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?"
-    r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$"
+    r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$",
+    re.ASCII,
 )
 FROZEN_NAME_RE = re.compile(r"^v(.+)\.yaml$")
 INTEGER_RE = re.compile(r"^-?(0|[1-9][0-9]*)$")
@@ -95,6 +97,17 @@ def suite_kind(path: Path) -> str:
     )
 
 
+class _SuiteConstructor(SafeConstructor):
+    def construct_scalar(self, node: Any) -> Any:
+        value = super().construct_scalar(node)
+        # The pure YAML scanner leaves JSON's escaped UTF-16 pairs as two
+        # surrogates. Combine valid pairs and reject lone halves before any
+        # length checks, network activity or UTF-8 serialization.
+        if isinstance(value, str) and re.search(r"[\ud800-\udfff]", value):
+            return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+        return value
+
+
 def _parse(path: Path) -> tuple[Any, bytes]:
     try:
         raw = path.read_bytes()
@@ -105,10 +118,13 @@ def _parse(path: Path) -> tuple[Any, bytes]:
     except UnicodeDecodeError:
         raise SuiteError(f"{path}: suite file is not UTF-8") from None
     yaml = YAML(typ="safe", pure=True)
+    yaml.Constructor = _SuiteConstructor
     yaml.version = (1, 2)
     try:
         return yaml.load(text), raw
-    except (YAMLError, ValueError) as e:  # duplicate keys are a YAMLError too
+    except (YAMLError, ValueError, LookupError, OverflowError, RecursionError) as e:
+        # Invalid explicit tags and Unicode escapes can raise built-in
+        # exceptions in the YAML constructor, before schema validation.
         raise SuiteError(f"{path}: cannot parse YAML/JSON: {e}") from None
 
 
@@ -172,6 +188,8 @@ def check_source_url(url: Any, where: str) -> None:
         _fail(where, "URL must be a string of at most 500 characters")
     if "#" in url:
         _fail(where, "URL must not contain a fragment")
+    if re.search(r"[\x00-\x20\x7f]", url):
+        _fail(where, "URL must not contain raw whitespace or control characters")
     try:
         parts = urlsplit(url)
         host = parts.hostname
@@ -194,8 +212,8 @@ def _gold_value_ok(ftype: str, value: Any) -> bool:
     if ftype == "string":
         return 1 <= len(value) <= 400 and value.strip() != ""
     if ftype == "integer":
-        return bool(INTEGER_RE.match(value))
-    return bool(NUMBER_RE.match(value))
+        return bool(INTEGER_RE.fullmatch(value))
+    return bool(NUMBER_RE.fullmatch(value))
 
 
 def _typed_equal(ftype: str, a: str, b: str) -> bool:
@@ -223,7 +241,7 @@ def validate_item(item: Any, kind: str, where: str) -> None:
         _fail(where, "item must be a mapping")
 
     item_id = _require(item, "id", where)
-    if not isinstance(item_id, str) or not 1 <= len(item_id) <= 64 or not ITEM_ID_RE.match(item_id):
+    if not isinstance(item_id, str) or not 1 <= len(item_id) <= 64 or not ITEM_ID_RE.fullmatch(item_id):
         _fail(where, "id must match ^[a-z0-9]+(-[a-z0-9]+)*$ with length 1-64")
     where = f"{where} ({item_id})"
     if kind == "frozen" and item_id.startswith("ex-"):
@@ -256,7 +274,7 @@ def validate_item(item: Any, kind: str, where: str) -> None:
         if not isinstance(f, dict):
             _fail(fw, "must be a mapping")
         name = _require(f, "name", fw)
-        if not isinstance(name, str) or not FIELD_NAME_RE.match(name):
+        if not isinstance(name, str) or not FIELD_NAME_RE.fullmatch(name):
             _fail(fw, "name must match ^[a-z][a-z0-9_]{0,63}$")
         if name in ftypes:
             _fail(fw, f"duplicate field name {name!r}")
@@ -303,7 +321,7 @@ def validate_item(item: Any, kind: str, where: str) -> None:
     elif "extracted" in gold:
         _fail(where, "gold.extracted is only allowed when require_tools has calculate")
     for key, value in (extracted or {}).items():
-        if not isinstance(key, str) or not FIELD_NAME_RE.match(key):
+        if not isinstance(key, str) or not FIELD_NAME_RE.fullmatch(key):
             _fail(where, f"gold.extracted key {key!r} must be a lower-case field name")
         if not isinstance(value, str) or not value.strip():
             _fail(where, f"gold.extracted.{key} must be a non-empty string")
@@ -367,11 +385,11 @@ def _validate_scoring(item: Mapping[str, Any], kind: str, where: str, ftypes: Ma
             if not isinstance(c, dict):
                 _fail(cw, "must be a mapping")
             cid = _require(c, "id", cw)
-            if not isinstance(cid, str) or not CHECK_ID_RE.match(cid) or cid in ids:
+            if not isinstance(cid, str) or not CHECK_ID_RE.fullmatch(cid) or cid in ids:
                 _fail(cw, "id must be unique and match ^[a-z][a-z0-9_]{0,63}$")
             ids.add(cid)
             fname = _require(c, "field", cw)
-            if fname not in ftypes:
+            if not isinstance(fname, str) or fname not in ftypes:
                 _fail(cw, "field must be an answer field name")
             op = _require(c, "op", cw)
             if op not in CHECK_OPS:
@@ -393,7 +411,7 @@ def _tolerances(obj: Mapping[str, Any], where: str) -> None:
     for key in ("absolute", "relative"):
         if key in obj:
             v = obj[key]
-            if not isinstance(v, str) or not TOLERANCE_RE.match(v):
+            if not isinstance(v, str) or not TOLERANCE_RE.fullmatch(v):
                 _fail(where, f"{key} must be a non-negative decimal string")
 
 
@@ -412,7 +430,7 @@ def _validate_file(path: Path, kind: str) -> tuple[dict[str, Any], bytes]:
     frozen = _require(data, "frozen", where)
     items = _require(data, "items", where)
 
-    if not isinstance(version, str) or not SEMVER_RE.match(version):
+    if not isinstance(version, str) or not SEMVER_RE.fullmatch(version):
         _fail(where, "version must be a semantic version string")
     _bool(frozen, f"{where}.frozen")
     if not isinstance(items, list):
@@ -421,7 +439,7 @@ def _validate_file(path: Path, kind: str) -> tuple[dict[str, Any], bytes]:
     if kind == "frozen":
         if suite_id != FROZEN_SUITE_ID:
             _fail(where, f"frozen suite id must be {FROZEN_SUITE_ID!r}")
-        m = FROZEN_NAME_RE.match(path.name)
+        m = FROZEN_NAME_RE.fullmatch(path.name)
         if not m or m.group(1) != version:
             _fail(where, "frozen suite version must match the file name v<version>.yaml")
         if frozen is not True:
@@ -429,7 +447,7 @@ def _validate_file(path: Path, kind: str) -> tuple[dict[str, Any], bytes]:
         if not FROZEN_MIN_ITEMS <= len(items) <= FROZEN_MAX_ITEMS:
             _fail(where, f"frozen suite must have {FROZEN_MIN_ITEMS}-{FROZEN_MAX_ITEMS} items")
     else:
-        if not isinstance(suite_id, str) or not DEV_SUITE_ID_RE.match(suite_id):
+        if not isinstance(suite_id, str) or not DEV_SUITE_ID_RE.fullmatch(suite_id):
             _fail(where, "dev suite id must be lower-case letters, digits and hyphens, length 1-64")
         if frozen is not False:
             _fail(where, "dev suite must have frozen: false")
