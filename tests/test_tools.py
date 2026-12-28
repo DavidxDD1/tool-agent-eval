@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -14,6 +15,7 @@ from tool_agent_eval.tools import (
     LiveSnapshots,
     PrefetchRecord,
     ReplaySnapshots,
+    _snapshot_directory,
     calculate,
     sha256_ref,
     write_snapshot,
@@ -235,6 +237,60 @@ def test_replay_without_body_file_is_snapshot_missing(tmp_path):
     assert t.execute("fetch_url", {"url": URL_A}) == {"ok": False, "error": "snapshot_missing"}
 
 
+def test_distinct_snapshots_are_regular_files_with_unchanged_hashes(tmp_path):
+    for body in (PAGE_A, PAGE_B, PAGE_A):
+        assert write_snapshot(tmp_path, body) == sha256_ref(body)
+    # A directory copy must include both bodies, even on Windows/NTFS.
+    files = list(tmp_path.iterdir())
+    assert len(files) == 2
+    assert {p.read_bytes() for p in files} == {PAGE_A, PAGE_B}
+
+
+def test_shared_snapshot_is_not_rewritten_for_another_item(tmp_path):
+    ref = write_snapshot(tmp_path, PAGE_A)
+    stored, = _snapshot_directory(tmp_path).iterdir()
+    # An interrupted second write could destroy the first item's evidence.
+    os.utime(stored, (946684800, 946684800))
+    previous = stored.stat().st_mtime_ns
+    assert write_snapshot(tmp_path, PAGE_A) == ref
+    assert stored.stat().st_mtime_ns == previous
+    assert stored.read_bytes() == PAGE_A
+
+
+def test_snapshot_conflict_preserves_the_existing_bytes(tmp_path):
+    write_snapshot(tmp_path, PAGE_A)
+    stored, = _snapshot_directory(tmp_path).iterdir()
+    stored.write_bytes(PAGE_B)
+    with pytest.raises(OSError, match="snapshot"):
+        write_snapshot(tmp_path, PAGE_A)
+    assert stored.read_bytes() == PAGE_B
+
+
+@pytest.mark.parametrize("separator", [":", "-"])
+def test_replay_original_and_windows_snapshot_names(tmp_path, separator):
+    rec = record(URL_A, PAGE_A)
+    (tmp_path / rec.content_hash.replace(":", separator)).write_bytes(PAGE_A)
+    assert ReplaySnapshots([rec.to_manifest()], tmp_path).body(rec) == PAGE_A
+
+
+@pytest.mark.parametrize("suffix", ["x" * 14, "\U0001f4c2" * 7], ids=["ascii", "non-bmp"])
+def test_long_checkout_path_preserves_snapshot_hash_and_replay(tmp_path, suffix):
+    # The folder itself fits MAX_PATH, but appending the full digest does not.
+    folder = tmp_path / ("d" * max(1, 175 - len(str(tmp_path))) + suffix)
+    rec = record(URL_A, PAGE_A)
+    assert len(str(folder / rec.content_hash).encode("utf-16-le")) // 2 > 260
+    assert write_snapshot(folder, PAGE_A) == rec.content_hash
+    stored, = _snapshot_directory(folder).iterdir()
+    try:
+        assert stored.read_bytes() == PAGE_A
+        tools = ItemTools(ITEM, ReplaySnapshots([rec.to_manifest()], folder))
+        result = tools.execute("fetch_url", {"url": URL_A})
+        assert result["ok"] and result["content_hash"] == rec.content_hash
+    finally:
+        # Ordinary temp cleanup can miss this file on Windows without long-path support.
+        stored.unlink()
+
+
 def test_replay_hash_mismatch(tmp_path):
     rec = record(URL_A, PAGE_A)
     (tmp_path / rec.content_hash).write_bytes(PAGE_A + b"tampered")
@@ -338,10 +394,43 @@ def test_extract_numeric_thousands_separators(tools):
     assert tools.execute("extract_fields", args)["ok"] is True
 
 
-def test_extract_numeric_cannot_truncate_longer_digit_run(tools):
+@pytest.mark.parametrize("evidence", ["Population 12340", "Population 1234", "1234"])
+def test_extract_numeric_cannot_truncate_longer_digit_run(tools, evidence):
     tools.execute("fetch_url", {"url": URL_A})
-    args = {"source_id": "s1", "fields": [field("n", "integer", "1234", "Population 12340")]}
+    args = {"source_id": "s1", "fields": [field("n", "integer", "1234", evidence)]}
     assert tools.execute("extract_fields", args)["error"] == "evidence_rejected"
+
+
+@pytest.mark.parametrize(
+    "text, evidence, value, ok",
+    [
+        ("Stock 12340; reserve 1234", "Stock 1234", "1234", False),
+        ("Stock 12340 parts", "2340 parts", "2340", False),
+        ("12340 and 91234", "1234", "1234", False),
+        ("12340 and 1234", "1234", "1234", True),
+        ("12.75", "12", "12", False),
+        ("12.75", "75", "75", False),
+        ("12.75", ".75", "0.75", False),
+        ("12.75", "12.7", "12.7", False),
+        ("1 234.50", "1 234.5", "1234.5", False),
+        ("Value １２３４０", "Value 1234", "1234", False),
+        ("Stock 1234.", "1234", "1234", True),
+        ("1,234.50", "1,234.50", "1234.5", True),
+        ("12.75 14.25", "12.75", "12.750", True),
+        ("12.75 14.25", "14.25", "14.25", True),
+        ("12340 or 1234", "2340 or 1234", "2340", False),
+        ("12340 or 1234", "2340 or 1234", "1234", True),
+    ],
+)
+def test_extract_numeric_checks_source_boundaries(text, evidence, value, ok):
+    body = text.encode("utf-8")
+    tools = ItemTools(ITEM, LiveSnapshots([(record(URL_A, body), body)]))
+    tools.execute("fetch_url", {"url": URL_A})
+    args = {"source_id": "s1", "fields": [field("qty", "number", value, evidence)]}
+    result = tools.execute("extract_fields", args)
+    assert result["ok"] is ok
+    if not ok:
+        assert result == {"ok": False, "error": "evidence_rejected", "failed_fields": ["qty"]}
 
 
 def test_extract_numeric_decimal_equality(tools):

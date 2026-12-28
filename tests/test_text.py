@@ -129,6 +129,32 @@ def test_non_text_codec_label_is_not_used():
     assert render_text(b"aGk=", "text/plain; charset=base64") == "aGk="
 
 
+@pytest.mark.parametrize("label", [
+    "idna", "punycode", "undefined", "unicode_escape", "raw-unicode-escape", "broken\0label",
+])
+def test_non_charset_codecs_cannot_transform_the_original_text(label):
+    text = E_ACUTE + r" \u0041"
+    assert render_text(text.encode(), "text/plain; charset=" + label) == text
+
+
+@pytest.mark.parametrize("other", ["x-charset=cp1252", 'note="; charset=cp1252"'])
+def test_only_the_charset_parameter_controls_decoding(other):
+    assert render_text(E_ACUTE.encode(), f"text/plain; {other}; charset=utf-8") == E_ACUTE
+
+
+@pytest.mark.parametrize("decoy", [
+    b'<!-- <meta charset=cp1252> -->', b'<img alt="<meta charset=cp1252>">',
+    b'<script>"<meta charset=cp1252>"</script>',
+])
+def test_only_actual_meta_tags_control_decoding(decoy):
+    body = decoy + b'<meta charset=utf-8><p>' + E_ACUTE.encode() + b'</p>'
+    assert render_text(body, "text/html") == E_ACUTE
+
+
+def test_decoded_lone_surrogate_cannot_break_utf8_requests():
+    assert render_text(b"+2AA-", "text/plain; charset=utf-7") == REPL
+
+
 def test_invalid_utf8_is_replaced():
     assert render_text(b"a\xffb", "text/plain") == "a" + REPL + "b"
 
@@ -171,6 +197,12 @@ def test_nfkc_and_whitespace_collapse():
 
 def test_comment_tail_is_kept():
     assert render_text(b"<p>a<!-- c -->b</p>", "text/html") == "ab"
+
+
+def test_deep_html_keeps_inline_tails_and_block_spacing():
+    middle = b"ab<!-- ignore -->c<script>ignore</script>d<br>e"
+    body = b"<p>top</p>" + b"<div>" * 1200 + middle + b"</div>" * 1200 + b"end"
+    assert render_text(body, "text/html") == "top abcd e end"
 
 
 def test_model_text_truncates_to_32000_code_points():

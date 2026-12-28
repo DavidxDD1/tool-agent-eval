@@ -556,7 +556,8 @@ def test_default_production_path_is_blocked_by_conftest():
 def test_model_tools_module_does_not_import_prefetch():
     import tool_agent_eval.tools as tools_mod
 
-    src = open(tools_mod.__file__, encoding="utf-8").read()
+    with open(tools_mod.__file__, encoding="utf-8") as source:
+        src = source.read()
     assert "prefetch import" not in src and "import prefetch" not in src
     assert "http.client" not in src and "socket" not in src
 
@@ -599,6 +600,10 @@ class FakeSock:
 
 
 class FakeContext:
+    # HTTPSConnection also reads these attributes on Python 3.11.
+    verify_mode = ssl.CERT_REQUIRED
+    check_hostname = True
+
     def __init__(self, tls_sock=None, error=None):
         self.tls_sock = tls_sock
         self.error = error

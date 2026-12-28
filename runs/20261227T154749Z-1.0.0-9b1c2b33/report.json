@@ -1,0 +1,1461 @@
+{
+  "complete": true,
+  "official": true,
+  "suite_id": "frozen-v1",
+  "suite_version": "1.0.0",
+  "suite_sha256": "sha256:21bef0f6e9d027d9d17263890f572f1ec05d0ec3a52f7fdc5ac1a9bca8e94581",
+  "run_id": "20261227T154749Z-1.0.0-9b1c2b33",
+  "mode": "replay",
+  "replay_of": "20261227T152515Z-1.0.0-98ee9713",
+  "snapshot_source_run_id": "20261227T151954Z-1.0.0-b6b7b223",
+  "started_at": "2026-12-27T15:47:49Z",
+  "finished_at": "2026-12-27T15:48:58Z",
+  "model": "deepseek-flash",
+  "temperature": 0,
+  "limits": {
+    "max_steps": 8,
+    "item_timeout_s": 120,
+    "fetch_timeout_s": 20,
+    "max_body_bytes": 2000000,
+    "model_text_chars": 32000,
+    "adapter_retry_wait_step_s": 1800,
+    "adapter_retry_wait_run_s": 14400
+  },
+  "n_total": 20,
+  "n_passed": 20,
+  "n_failed": 0,
+  "success_rate": 1.0,
+  "mean_value_score": 1.0,
+  "failure_taxonomy": {
+    "no_answer": 0,
+    "tool_error": 0,
+    "disallowed_tool": 0,
+    "extraction_miss": 0,
+    "calculation_error": 0,
+    "missing_citation": 0,
+    "wrong_answer": 0
+  },
+  "comparison": {
+    "status": "compared",
+    "baseline_run_id": "20261227T152515Z-1.0.0-98ee9713",
+    "baseline_suite_version": "1.0.0",
+    "baseline_suite_sha256": "sha256:21bef0f6e9d027d9d17263890f572f1ec05d0ec3a52f7fdc5ac1a9bca8e94581",
+    "suite_version_match": true,
+    "agent_delta_valid": true,
+    "invalid_reason": null,
+    "success_rate_before": 1.0,
+    "success_rate_after": 1.0,
+    "success_rate_delta": 0.0,
+    "newly_passed": [],
+    "newly_failed": [],
+    "taxonomy_delta": {
+      "no_answer": 0,
+      "tool_error": 0,
+      "disallowed_tool": 0,
+      "extraction_miss": 0,
+      "calculation_error": 0,
+      "missing_citation": 0,
+      "wrong_answer": 0
+    }
+  },
+  "items": [
+    {
+      "id": "rfc1925-truth-1",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": null,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "truth_text": "It Has To Work."
+      },
+      "citations": [
+        {
+          "url": "https://www.rfc-editor.org/rfc/rfc1925.txt",
+          "evidence": "(1)  It Has To Work.",
+          "field": "truth_text"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 3,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://www.rfc-editor.org/rfc/rfc1925.txt",
+          "content_hash": "sha256:ea19f6e8d45a9fdc72bd7a4c8160c2be1b761cbee0aa84621cd8b6c09c3d5c9c",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "rfc3514-document-title",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": null,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "document_title": "The Security Flag in the IPv4 Header"
+      },
+      "citations": [
+        {
+          "url": "https://www.rfc-editor.org/rfc/rfc3514.txt",
+          "evidence": "                  The Security Flag in the IPv4 Header\n\nStatus of this Memo",
+          "field": "document_title"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 3,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://www.rfc-editor.org/rfc/rfc3514.txt",
+          "content_hash": "sha256:5f97a7c140f6066c83e09dd686504f835a59557658a4289448a38eb177562c65",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "rfc1149-typical-mtu",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": null,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "typical_mtu_mg": "256"
+      },
+      "citations": [
+        {
+          "url": "https://www.rfc-editor.org/rfc/rfc1149.txt",
+          "evidence": "A typical MTU is 256 milligrams.",
+          "field": "typical_mtu_mg"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 3,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://www.rfc-editor.org/rfc/rfc1149.txt",
+          "content_hash": "sha256:a8660fa4f47bd5e3db1cd5d5baad983d8b6f3f1e8a1a04b8552f3c2ce8f33c18",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "rfc4180-csv-mime",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": null,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "mime_type": "text/csv"
+      },
+      "citations": [
+        {
+          "url": "https://www.rfc-editor.org/rfc/rfc4180.txt",
+          "evidence": "Subject: Registration of MIME media type text/csv",
+          "field": "mime_type"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 3,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://www.rfc-editor.org/rfc/rfc4180.txt",
+          "content_hash": "sha256:5d9ec035aa40c0108362cb767c9e2d08c30f7225cb2a4715f484cb13c29b5f21",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "rfc768-number-and-date",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": null,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "protocol_number": "17",
+        "published_on": "28 August 1980"
+      },
+      "citations": [
+        {
+          "url": "https://www.rfc-editor.org/rfc/rfc768.txt",
+          "evidence": "This is protocol  17 (21 octal)  when used  in  the  Internet  Protocol.",
+          "field": "protocol_number"
+        },
+        {
+          "url": "https://www.rfc-editor.org/rfc/rfc768.txt",
+          "evidence": "RFC 768                                                        J. Postel\n                                                                     ISI\n                                                          28 August 1980",
+          "field": "published_on"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 3,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 4,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://www.rfc-editor.org/rfc/rfc768.txt",
+          "content_hash": "sha256:7dc8880e1ecef9c3f9da0db4b876a16e96bfa4f0953cc9d977d414f8f680c2f0",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "pypi-six-1-16-0-meta",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": null,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "package_author": "Benjamin Peterson",
+        "package_summary": "Python 2 and 3 compatibility utilities"
+      },
+      "citations": [
+        {
+          "url": "https://pypi.org/pypi/six/1.16.0/json",
+          "evidence": "\"author\":\"Benjamin Peterson\"",
+          "field": "package_author"
+        },
+        {
+          "url": "https://pypi.org/pypi/six/1.16.0/json",
+          "evidence": "\"summary\":\"Python 2 and 3 compatibility utilities\"",
+          "field": "package_summary"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 3,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 4,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://pypi.org/pypi/six/1.16.0/json",
+          "content_hash": "sha256:37ed5ffaaf0e18e8fe7eb6d175135639ad784465e11f36ee38188ab2e0c7a499",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "pypi-click-8-1-7-meta",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": null,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "package_license": "BSD-3-Clause",
+        "requires_python": ">=3.7"
+      },
+      "citations": [
+        {
+          "url": "https://pypi.org/pypi/click/8.1.7/json",
+          "evidence": "\"license\":\"BSD-3-Clause\"",
+          "field": "package_license"
+        },
+        {
+          "url": "https://pypi.org/pypi/click/8.1.7/json",
+          "evidence": "\"requires_python\":\">=3.7\",\"summary\"",
+          "field": "requires_python"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 3,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 4,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://pypi.org/pypi/click/8.1.7/json",
+          "content_hash": "sha256:7299cb22def04bee3a0514f506633a20f3061b0c9a7df0503257776c11ba4530",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "nobel-1932-physics",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": null,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "laureate": "Werner Heisenberg",
+        "date_awarded": "1933-11-09"
+      },
+      "citations": [
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1932&nobelPrizeCategory=phy",
+          "evidence": "\"knownName\":{\"en\":\"Werner Heisenberg\"}",
+          "field": "laureate"
+        },
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1932&nobelPrizeCategory=phy",
+          "evidence": "\"dateAwarded\":\"1933-11-09\"",
+          "field": "date_awarded"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 3,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 4,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1932&nobelPrizeCategory=phy",
+          "content_hash": "sha256:6fe9cf65f7455a1a9906cfb6854d42bf7c2afa75847ae61daedebe343bd8ab2b",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "nasa-mars-eq-diameter",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": true,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "equatorial_radius_km": "3396.2",
+        "equatorial_diameter_km": "6792.4"
+      },
+      "citations": [
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/marsfact.html",
+          "evidence": "Equatorial radius (km) 3396.2",
+          "field": "equatorial_radius_km"
+        },
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/marsfact.html",
+          "evidence": "Equatorial radius (km) 3396.2",
+          "field": "equatorial_diameter_km"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": false,
+          "error": "evidence_rejected"
+        },
+        {
+          "step": 3,
+          "name": "extract_fields",
+          "ok": false,
+          "error": "evidence_rejected"
+        },
+        {
+          "step": 4,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 5,
+          "name": "calculate",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 6,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 7,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/marsfact.html",
+          "content_hash": "sha256:366b0ce9b69cbee370be904956748af954468a41b93dc71a796a986519aa8d74",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "nasa-venus-eq-diameter",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": true,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "equatorial_radius_km": "6051.8",
+        "equatorial_diameter_km": "12103.6"
+      },
+      "citations": [
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/venusfact.html",
+          "evidence": "Equatorial radius (km) 6051.8",
+          "field": "equatorial_radius_km"
+        },
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/venusfact.html",
+          "evidence": "Equatorial radius (km) 6051.8",
+          "field": "equatorial_diameter_km"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": false,
+          "error": "evidence_rejected"
+        },
+        {
+          "step": 3,
+          "name": "extract_fields",
+          "ok": false,
+          "error": "evidence_rejected"
+        },
+        {
+          "step": 4,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 5,
+          "name": "calculate",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 6,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 7,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/venusfact.html",
+          "content_hash": "sha256:473c61da0bf7188764ec8ae5b12c0fdc9f922bccd9e3f6b47c885fef0723541c",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "nasa-moon-eq-diameter",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": true,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "equatorial_radius_km": "1738.1",
+        "equatorial_diameter_km": "3476.2"
+      },
+      "citations": [
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/moonfact.html",
+          "evidence": "Equatorial radius (km) 1738.1",
+          "field": "equatorial_radius_km"
+        },
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/moonfact.html",
+          "evidence": "Equatorial radius (km) 1738.1",
+          "field": "equatorial_diameter_km"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": false,
+          "error": "evidence_rejected"
+        },
+        {
+          "step": 3,
+          "name": "extract_fields",
+          "ok": false,
+          "error": "evidence_rejected"
+        },
+        {
+          "step": 4,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 5,
+          "name": "calculate",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 6,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 7,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/moonfact.html",
+          "content_hash": "sha256:a468979dfb4179e36a3f6579cd2d1d4a475b5c6da29313fd470fa68ca1aa30c1",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "nasa-mercury-eq-diameter",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": true,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "equatorial_radius_km": "2440.5",
+        "equatorial_diameter_km": "4881"
+      },
+      "citations": [
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/mercuryfact.html",
+          "evidence": "Equatorial radius (km) 2440.5",
+          "field": "equatorial_radius_km"
+        },
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/mercuryfact.html",
+          "evidence": "Equatorial radius (km) 2440.5",
+          "field": "equatorial_diameter_km"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": false,
+          "error": "evidence_rejected"
+        },
+        {
+          "step": 3,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 4,
+          "name": "calculate",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 5,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 6,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/mercuryfact.html",
+          "content_hash": "sha256:170d9f2d2ba7f7ae322c68d473ccb0b35ab94f4b4aca197bf74fe3b7e4e10f3f",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "nasa-mars-sidereal-orbit",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": null,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "sidereal_orbit_days": "686.980"
+      },
+      "citations": [
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/marsfact.html",
+          "evidence": "Sidereal orbit period (days) 686.980",
+          "field": "sidereal_orbit_days"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": false,
+          "error": "evidence_rejected"
+        },
+        {
+          "step": 3,
+          "name": "extract_fields",
+          "ok": false,
+          "error": "evidence_rejected"
+        },
+        {
+          "step": 4,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 5,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/marsfact.html",
+          "content_hash": "sha256:366b0ce9b69cbee370be904956748af954468a41b93dc71a796a986519aa8d74",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "nasa-venus-mass",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": null,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "mass_e24_kg": "4.8673"
+      },
+      "citations": [
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/venusfact.html",
+          "evidence": "Mass (1024 kg) 4.8673",
+          "field": "mass_e24_kg"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": false,
+          "error": "evidence_rejected"
+        },
+        {
+          "step": 3,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 4,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/venusfact.html",
+          "content_hash": "sha256:473c61da0bf7188764ec8ae5b12c0fdc9f922bccd9e3f6b47c885fef0723541c",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "nasa-moon-density",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": null,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "mean_density_kg_m3": "3344"
+      },
+      "citations": [
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/moonfact.html",
+          "evidence": "Mean density (kg/m3) 3344",
+          "field": "mean_density_kg_m3"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": false,
+          "error": "evidence_rejected"
+        },
+        {
+          "step": 3,
+          "name": "extract_fields",
+          "ok": false,
+          "error": "evidence_rejected"
+        },
+        {
+          "step": 4,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 5,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/moonfact.html",
+          "content_hash": "sha256:a468979dfb4179e36a3f6579cd2d1d4a475b5c6da29313fd470fa68ca1aa30c1",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "nasa-jupiter-mean-gravity",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": null,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "gravity_mean_m_s2": "25.92"
+      },
+      "citations": [
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/jupiterfact.html",
+          "evidence": "Gravity (mean, 1 bar) (m/s2) 25.92",
+          "field": "gravity_mean_m_s2"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": false,
+          "error": "evidence_rejected"
+        },
+        {
+          "step": 3,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 4,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://nssdc.gsfc.nasa.gov/planetary/factsheet/jupiterfact.html",
+          "content_hash": "sha256:9ac7835ae5387261bc02019a641bbfc8450122ffebebffea5678c3de6c54d0cb",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "nobel-1901-physics",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": true,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "laureate": "Wilhelm Conrad Röntgen",
+        "date_awarded": "1901-11-12",
+        "half_prize_sek": "75391"
+      },
+      "citations": [
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1901&nobelPrizeCategory=phy",
+          "evidence": "\"knownName\":{\"en\":\"Wilhelm Conrad Röntgen\"}",
+          "field": "laureate"
+        },
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1901&nobelPrizeCategory=phy",
+          "evidence": "\"dateAwarded\":\"1901-11-12\"",
+          "field": "date_awarded"
+        },
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1901&nobelPrizeCategory=phy",
+          "evidence": "\"prizeAmount\":150782",
+          "field": "half_prize_sek"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 3,
+          "name": "calculate",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 4,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 5,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 6,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1901&nobelPrizeCategory=phy",
+          "content_hash": "sha256:ddcf5a4d419655b0f61e35f3826d565799351827458a10b1e105dc88a68b8602",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "nobel-1922-physics",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": true,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "laureate": "Niels Bohr",
+        "date_awarded": "1922-11-09",
+        "half_prize_sek": "61241.5"
+      },
+      "citations": [
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1922&nobelPrizeCategory=phy",
+          "evidence": "\"knownName\":{\"en\":\"Niels Bohr\"}",
+          "field": "laureate"
+        },
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1922&nobelPrizeCategory=phy",
+          "evidence": "\"dateAwarded\":\"1922-11-09\"",
+          "field": "date_awarded"
+        },
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1922&nobelPrizeCategory=phy",
+          "evidence": "\"prizeAmount\":122483",
+          "field": "half_prize_sek"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 3,
+          "name": "calculate",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 4,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 5,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 6,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1922&nobelPrizeCategory=phy",
+          "content_hash": "sha256:ebd028b4f31ca8aabed2de36a3ef4c2c14d20bc461d5a0a022c6d052309bc51e",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "nobel-1954-chemistry",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": true,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "laureate": "Linus Pauling",
+        "date_awarded": "1954-11-03",
+        "half_prize_sek": "90823.5"
+      },
+      "citations": [
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1954&nobelPrizeCategory=che",
+          "evidence": "\"knownName\":{\"en\":\"Linus Pauling\"}",
+          "field": "laureate"
+        },
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1954&nobelPrizeCategory=che",
+          "evidence": "\"dateAwarded\":\"1954-11-03\"",
+          "field": "date_awarded"
+        },
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1954&nobelPrizeCategory=che",
+          "evidence": "\"prizeAmount\":181647",
+          "field": "half_prize_sek"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 3,
+          "name": "calculate",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 4,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 5,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 6,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1954&nobelPrizeCategory=che",
+          "content_hash": "sha256:4f2a85f293d7ef19d94c1ac7eee283aeb100c8e7b2db1c8badd3f99cd7eef57c",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    },
+    {
+      "id": "nobel-1964-chemistry",
+      "pass": true,
+      "value_score": 1.0,
+      "failure_type": null,
+      "detail_code": null,
+      "signals": {
+        "disallowed_calls": 0,
+        "fetch_errors": 0,
+        "timeout": false,
+        "extracted_complete": true,
+        "citation_ok": true,
+        "required_tools_ok": true,
+        "value_score": 1.0
+      },
+      "final_fields": {
+        "laureate": "Dorothy Crowfoot Hodgkin",
+        "date_awarded": "1964-10-29",
+        "half_prize_sek": "136500"
+      },
+      "citations": [
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1964&nobelPrizeCategory=che",
+          "evidence": "\"knownName\":{\"en\":\"Dorothy Crowfoot Hodgkin\"}",
+          "field": "laureate"
+        },
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1964&nobelPrizeCategory=che",
+          "evidence": "\"dateAwarded\":\"1964-10-29\"",
+          "field": "date_awarded"
+        },
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1964&nobelPrizeCategory=che",
+          "evidence": "\"prizeAmount\":273000",
+          "field": "half_prize_sek"
+        }
+      ],
+      "tool_calls": [
+        {
+          "step": 1,
+          "name": "fetch_url",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 2,
+          "name": "extract_fields",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 3,
+          "name": "calculate",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 4,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 5,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        },
+        {
+          "step": 6,
+          "name": "cite",
+          "ok": true,
+          "error": null
+        }
+      ],
+      "content_hashes": [
+        {
+          "url": "https://api.nobelprize.org/2.1/nobelPrizes?nobelPrizeYear=1964&nobelPrizeCategory=che",
+          "content_hash": "sha256:f7ebe9fec39690138c046f0207b4f539dbcdf190753600da773e84ae83f8ca02",
+          "truncated": false
+        }
+      ],
+      "adapter_retries": []
+    }
+  ]
+}

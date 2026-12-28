@@ -6,12 +6,14 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 
 import pytest
 
 from tool_agent_eval import runner
 from tool_agent_eval.agent import MODEL_ENV, ConfigError, default_adapter
+from tool_agent_eval.tools import read_snapshot, sha256_ref
 
 from agent_fakes import (
     GOOD_SCRIPT,
@@ -61,6 +63,35 @@ def _report(tmp_path):
     return json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
 
 
+def test_replay_help_discloses_model_calls_and_cost(capsys):
+    with pytest.raises(SystemExit) as done:
+        runner.main(["--help"])
+    assert done.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "--replay" in help_text and "model calls may incur charges" in help_text
+
+
+@pytest.mark.parametrize("unknown", [False, True])
+def test_narrow_console_does_not_lose_the_exit_code_or_report_path(tmp_path, unknown):
+    suite = write_suite(tmp_path, [item()])
+    runs = tmp_path / "结果\U0001f4be" / "runs"
+    argv = ["--suite", str(suite)]
+    if unknown:
+        argv += ["--item", "调试\U0001f4be"]
+    with io.TextIOWrapper(io.BytesIO(), encoding="ascii") as stream:
+        rc = runner.main(
+            argv, environ=ENV, adapter_factory=lambda m, e: ScriptedAdapter(GOOD_SCRIPT),
+            prefetch_fn=FakePrefetch(), runs_dir=runs, out=stream, err=stream,
+        )
+        stream.seek(0)
+        if unknown:
+            assert rc == 3 and "unknown item" in stream.read() and not runs.exists()
+        else:
+            summary = json.load(stream)
+            assert rc == 0 and Path(summary["report_json"]) == runs / summary["run_id"] / "report.json"
+            assert Path(summary["report_json"]).is_file()
+
+
 def test_dev_run_end_to_end(tmp_path):
     suite = write_suite(tmp_path, [item()])
     fetch = FakePrefetch()
@@ -90,7 +121,10 @@ def test_dev_run_end_to_end(tmp_path):
     (rec,) = manifest["records"]
     assert set(rec) == {"item_id", "requested_url", "ok", "error", "final_url", "content_type",
                         "content_hash", "byte_length", "truncated"}
-    assert (run_dir / "snapshots" / rec["content_hash"]).read_bytes() == PAGE
+    (snapshot,) = (run_dir / "snapshots").iterdir()
+    assert read_snapshot(snapshot.parent, rec["content_hash"]) == PAGE
+    assert rec["content_hash"] == sha256_ref(PAGE)
+    assert snapshot.name == (rec["content_hash"].replace(":", "-") if os.name == "nt" else rec["content_hash"])
     assert not (tmp_path / "runs" / "LATEST").exists()
     assert not (run_dir / "dev-summary.json").exists()
 
@@ -139,9 +173,58 @@ def test_no_page_text_in_outputs(tmp_path):
     rc, out, *_ = _main(["--suite", str(suite)], tmp_path)
     assert rc == 0
     (run_dir,) = _runs(tmp_path)
-    blobs = [out] + [(run_dir / f).read_text() for f in ("manifest.json", "report.json", "report.md")]
+    blobs = [out] + [(run_dir / f).read_text(encoding="utf-8") for f in ("manifest.json", "report.json", "report.md")]
     for blob in blobs:
         assert "Planet" not in blob and '"text"' not in blob
+
+
+@pytest.mark.parametrize("name", [PAGE.decode(), {"text": PAGE.decode()}, ["Planet", "Radius"]])
+def test_invalid_tool_names_cannot_copy_page_content_into_a_report(tmp_path, name):
+    suite = write_suite(tmp_path, [item()])
+    replies = [
+        GOOD_SCRIPT[0],
+        {"type": "tool", "name": name, "arguments": {}},
+        {"type": "tool", "name": "search", "arguments": {}},
+        *GOOD_SCRIPT[1:],
+    ]
+    rc, out, err, _ = _main(["--suite", str(suite)], tmp_path, replies)
+    assert rc == 0, err
+    report = _report(tmp_path)
+    row, = report["items"]
+    assert row["failure_type"] == "disallowed_tool" and row["signals"]["disallowed_calls"] == 2
+    assert row["tool_calls"][1] == {"step": 2, "name": "[REDACTED]", "ok": False, "error": "disallowed"}
+    assert row["tool_calls"][2]["name"] == "search"
+    assert "Planet" not in out + err + json.dumps(report)
+
+
+@pytest.mark.parametrize("call_cite", [True, False], ids=["real-cite", "inline-claim"])
+def test_v1_result_checks_do_not_prove_the_derivation(tmp_path, call_cite):
+    """The offline counterexample in ITERATION_LOG, under §§4.4 and 5.3."""
+    task = item(
+        question="What is the total price for two units?",
+        answer_fields=[{"name": "total", "type": "integer", "computed": True, "description": "Total price"}],
+        gold={"extracted": {"price": "47"}, "answer": {"total": "94"}},
+    )
+    suite = write_suite(tmp_path, [task])
+    fetch = FakePrefetch(lambda i, u: ok_prefetch(i, u, b"Catalog year 2035\nUnit price 47", "text/plain"))
+    year = {"name": "year", "type": "integer", "value": "2035", "evidence": "Catalog year 2035"}
+    citation = {"url": URL, "evidence": year["evidence"], "field": "total"}
+    replies = [
+        GOOD_SCRIPT[0],
+        {"type": "tool", "name": "extract_fields", "arguments": {"source_id": "s1", "fields": [year]}},
+        {"type": "tool", "name": "calculate", "arguments": {"expression": "90 + 4"}},
+    ]
+    final = {"type": "final", "fields": {"total": "94"}}
+    if call_cite:
+        replies.append({"type": "tool", "name": "cite", "arguments": citation})
+    else:
+        final["citations"] = [citation]
+    rc, _, err, _ = _main(["--suite", str(suite)], tmp_path, [*replies, final], prefetch_fn=fetch)
+    assert rc == 0, err
+    row, = _report(tmp_path)["items"]
+    assert row["signals"]["extracted_complete"] is False and row["value_score"] == 1
+    assert row["citations"] == ([citation] if call_cite else [])
+    assert row["signals"]["citation_ok"] is call_cite and row["pass"] is call_cite
 
 
 def test_missing_model_env_exits_3_without_writing(tmp_path):
@@ -222,4 +305,4 @@ def test_secret_like_env_not_written(tmp_path):
     (run_dir,) = _runs(tmp_path)
     for f in run_dir.iterdir():
         if f.is_file():
-            assert "sk-secret-value-123" not in f.read_text()
+            assert "sk-secret-value-123" not in f.read_text(encoding="utf-8")

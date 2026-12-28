@@ -81,7 +81,9 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit
 
+from ._json import decode_json
 from .agent import (
+    MODEL_ENV,
     TEMPERATURE,
     AdapterError,
     AdapterReadTimeout,
@@ -299,8 +301,8 @@ def reply_text(message: Mapping[str, Any]) -> str:
         arguments: Any = raw
         if isinstance(raw, str):
             try:
-                arguments = json.loads(raw)
-            except (ValueError, RecursionError):
+                arguments = decode_json(raw)
+            except ValueError:
                 arguments = raw  # left for the tool to reject as invalid_arguments
         return json.dumps(
             {"type": "tool", "name": fn.get("name"), "arguments": arguments}, ensure_ascii=False
@@ -450,7 +452,12 @@ def urllib_transport(url: str, headers: Mapping[str, str], body: bytes, timeout:
     (``RemoteDisconnected`` after sending, ``IncompleteRead``, a refused
     connection or tunnel, DNS and TLS errors, ...) propagate unchanged.
     """
-    req = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
+    req = urllib.request.Request(url, data=body, method="POST")
+    for name, value in headers.items():
+        if name.lower() == "authorization":
+            req.add_unredirected_header(name, value)
+        else:
+            req.add_header(name, value)
     try:
         with _open(req, timeout) as resp:
             return resp.status, resp.read()
@@ -483,8 +490,11 @@ def redact(text: str, secret: str) -> str:
 
 
 def completions_url(base_url: str) -> str:
-    base = base_url.strip().rstrip("/")
-    return base if base.endswith(COMPLETIONS_PATH) else base + COMPLETIONS_PATH
+    parts = urlsplit(base_url.strip())
+    path = parts.path.rstrip("/")
+    if not path.endswith(COMPLETIONS_PATH):
+        path += COMPLETIONS_PATH
+    return parts._replace(path=path).geturl()
 
 
 # --------------------------------------------------------------------------
@@ -528,7 +538,7 @@ class OpenAIChatAdapter:
         self._now = now
 
     def __repr__(self) -> str:
-        return f"OpenAIChatAdapter(model={self.model!r}, url={self.url!r})"
+        return f"OpenAIChatAdapter(model={self.model!r})"
 
     def request_body(self, messages: Sequence[Message]) -> dict[str, Any]:
         body: dict[str, Any] = {
@@ -536,6 +546,9 @@ class OpenAIChatAdapter:
             "messages": to_chat_messages(messages),
             "temperature": TEMPERATURE,
         }
+        # Flash otherwise defaults to thinking mode, which ignores temperature.
+        if self.model == "deepseek-flash":
+            body["thinking"] = {"type": "disabled"}
         tools = tool_definitions(_allowed_tools(messages))
         if tools:
             body["tools"] = tools
@@ -655,8 +668,20 @@ class OpenAIChatAdapter:
             if cap is None:
                 cap = self._cap_hit(step_wait + backoff, self.run_wait_s + backoff)
                 why = f"would exceed with the next {backoff} s backoff"
+            applied_backoff = None
+            if cap is None:
+                waited_from = self._clock()
+                self._sleep(backoff)
+                waited = self._clock() - waited_from
+                step_wait += waited
+                self.run_wait_s += waited
+                # Actual sleep may exceed the requested backoff. Check the
+                # wall clock again before issuing another billable request.
+                applied_backoff = backoff
+                cap = self._cap_hit(step_wait, self.run_wait_s)
+                why = "exceeds after backoff"
             if cap is not None:
-                record(failure.status, failure.detail, "cap_exceeded", None, stamp, duration)
+                record(failure.status, failure.detail, "cap_exceeded", applied_backoff, stamp, duration)
                 limit = self.step_wait_cap_s if cap == STEP_WAIT_CAP else self.run_wait_cap_s
                 raise failed(
                     OverloadCapExceeded,
@@ -665,11 +690,6 @@ class OpenAIChatAdapter:
                     f"last failure: {failure.detail}",
                     cap,
                 ) from None
-            waited_from = self._clock()
-            self._sleep(backoff)
-            waited = self._clock() - waited_from
-            step_wait += waited
-            self.run_wait_s += waited
             record(failure.status, failure.detail, "retry", backoff, stamp, duration)
 
     def _attempt(
@@ -707,7 +727,15 @@ class OpenAIChatAdapter:
         message = choices[0].get("message")
         if not isinstance(message, dict):
             raise AdapterError("chat completions response has no message")
-        return reply_text(message)
+        text = reply_text(message)
+        # A gateway can echo credentials even on HTTP 200. Block the reply
+        # before a later request or a final field can persist it. Check the
+        # decoded object too when JSON escapes could conceal the literal key.
+        if self._api_key and (
+            self._api_key in text or ("\\" in text and self._api_key in str(parse_reply(text)))
+        ):
+            raise AdapterError("chat completions response contains the configured credential")
+        return text
 
 
 class _Transient(Exception):
@@ -738,8 +766,8 @@ def _clip(text: str) -> str:
 
 def _json_or_none(raw: bytes) -> Any:
     try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError, RecursionError):
+        return decode_json(raw.decode("utf-8"))
+    except ValueError:
         return None
 
 
@@ -761,8 +789,21 @@ def adapter_from_env(model: str, environ: Mapping[str, str]) -> OpenAIChatAdapte
     api_key = (environ.get(API_KEY_ENV) or "").strip()
     if not api_key:
         raise ConfigError(f"{API_KEY_ENV} is not set; the production chat adapter needs it")
+    if not all("!" <= c <= "~" for c in api_key):
+        raise ConfigError(f"{API_KEY_ENV} must be a single ASCII bearer token")
     base_url = (environ.get(BASE_URL_ENV) or "").strip() or DEFAULT_BASE_URL
-    parts = urlsplit(base_url)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
-        raise ConfigError(f"{BASE_URL_ENV} must be an http(s) URL")
+    if api_key in model:
+        raise ConfigError(f"{MODEL_ENV} must not contain the configured credential")
+    try:
+        parts = urlsplit(base_url)
+        valid = (
+            parts.scheme in ("http", "https") and parts.hostname and parts.port != 0
+            and parts.username is None and "#" not in base_url and not re.search(r"[\x00-\x20\x7f]", base_url)
+        )
+    except ValueError:  # malformed IPv6 or port; never print the supplied URL
+        valid = False
+    if not valid:
+        raise ConfigError(f"{BASE_URL_ENV} must be an http(s) URL without userinfo, whitespace or fragments")
+    if api_key in base_url:
+        raise ConfigError(f"{BASE_URL_ENV} must not contain the configured credential")
     return OpenAIChatAdapter(model, api_key, base_url)

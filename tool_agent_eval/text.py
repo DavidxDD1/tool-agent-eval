@@ -11,6 +11,7 @@ from __future__ import annotations
 import codecs
 import re
 import unicodedata
+from email.message import Message
 
 import html5lib
 
@@ -66,46 +67,38 @@ def _codec(label: str | None) -> str | None:
         label = "utf-16-le"
     try:
         info = codecs.lookup(label)
-    except LookupError:
+    except (LookupError, ValueError):
         return None
     if not getattr(info, "_is_text_encoding", True):  # e.g. base64, zlib
         return None
+    # These Python transformations are registered as text codecs but are
+    # not HTTP character sets. Some cannot even decode with errors="replace".
+    if info.name in {"idna", "punycode", "undefined", "unicode-escape", "raw-unicode-escape"}:
+        return None
     return info.name
-
-
-_CT_CHARSET = re.compile(r"""charset\s*=\s*("([^"]*)"|'([^']*)'|([^\s;"']+))""", re.I)
 
 
 def _charset_param(content_type: str | None) -> str | None:
     if content_type is None or ";" not in content_type:
         return None
-    params = content_type.split(";", 1)[1]
-    m = _CT_CHARSET.search(params)
-    if not m:
-        return None
-    return m.group(2) or m.group(3) or m.group(4)
-
-
-_META_TAG = re.compile(rb"<meta(?=[\s/>])[^>]*>", re.I)
-_ATTR = re.compile(rb"""([^\s=/>]+)(?:\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+)))?""")
+    header = Message()
+    header["Content-Type"] = content_type
+    label = header.get_param("charset")
+    return label if isinstance(label, str) else None
 
 
 def _prescan_meta_charset(body: bytes) -> str | None:
     """ASCII prescan of the first 1024 bytes for a meta-declared charset."""
     head = body[:1024]
-    for tag in _META_TAG.finditer(head):
-        attrs: dict[bytes, bytes] = {}
-        for a in _ATTR.finditer(tag.group(0)[5:]):
-            name = a.group(1).lower()
-            if name not in attrs:
-                attrs[name] = a.group(3) or a.group(4) or a.group(5) or b""
-        label: str | None = None
-        if b"charset" in attrs:
-            label = attrs[b"charset"].decode("ascii", "replace")
-        elif attrs.get(b"http-equiv", b"").strip().lower() == b"content-type":
-            m = _CT_CHARSET.search(attrs.get(b"content", b"").decode("ascii", "replace"))
-            if m:
-                label = m.group(2) or m.group(3) or m.group(4)
+    if b"<meta" not in head.lower():
+        return None
+    # The prefix can include comments, attribute values or scripts containing
+    # strings that look like a tag. Inspect elements, not those strings.
+    root = html5lib.parse(head.decode("ascii", "replace"), treebuilder="etree", namespaceHTMLElements=False)
+    for tag in root.iter("meta"):
+        label = tag.get("charset")
+        if label is None and tag.get("http-equiv", "").strip().lower() == "content-type":
+            label = _charset_param(tag.get("content"))
         codec = _codec(label)
         if codec:
             return codec
@@ -139,7 +132,9 @@ def decode_body(body: bytes, content_type: str | None) -> tuple[str, bool]:
         encoding = _prescan_meta_charset(payload)
     if encoding is None:
         encoding = "utf-8"
-    return payload.decode(encoding, errors="replace"), is_html
+    decoded = payload.decode(encoding, errors="replace")
+    # UTF-7 can yield isolated surrogates even with replacement enabled.
+    return re.sub(r"[\ud800-\udfff]", "\ufffd", decoded), is_html
 
 
 def _local(tag: object) -> str | None:
@@ -161,26 +156,21 @@ def html_to_text(markup: str) -> str:
         if out and out[-1][-1] not in WHITESPACE:
             out.append(" ")
 
-    def walk(el) -> None:
+    # Enter and leave elements explicitly so page depth cannot exhaust the
+    # Python call stack. A removed subtree still contributes its outside tail.
+    pending = [(root, False)]
+    while pending:
+        el, leaving = pending.pop()
         name = _local(el.tag)
-        if name is None:  # comment: contributes nothing, its tail is handled by parent
-            return
-        spaced = name in _SPACED_ELEMENTS
-        if spaced:
+        if name in _SPACED_ELEMENTS:
             space()
+        if leaving or name is None or name in _REMOVED_SUBTREES:
+            emit(el.tail)
+            continue
         if name not in ("br", "hr"):
             emit(el.text)
-        for child in list(el):
-            if _local(child.tag) in _REMOVED_SUBTREES:
-                emit(child.tail)
-                continue
-            walk(child)
-            emit(child.tail)
-        if spaced:
-            space()
-
-    if _local(root.tag) not in _REMOVED_SUBTREES:
-        walk(root)
+        pending.append((el, True))
+        pending.extend((child, False) for child in reversed(el))
     return normalize_ws("".join(out))
 
 

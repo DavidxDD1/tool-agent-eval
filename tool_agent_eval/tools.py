@@ -10,6 +10,7 @@ same :func:`tool_agent_eval.text.model_text`.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from dataclasses import asdict, dataclass
 from decimal import Context, Decimal, DivisionByZero, InvalidOperation, ROUND_HALF_EVEN
@@ -119,19 +120,59 @@ class ReplaySnapshots:
         return self._records.get((item_id, url))
 
     def body(self, record: PrefetchRecord) -> bytes:
-        path = self._dir / str(record.content_hash)
         try:
-            return path.read_bytes()
+            return read_snapshot(self._dir, record.content_hash)
         except OSError:
             raise _Missing from None
+
+
+def _snapshot_names(ref: str) -> tuple[str, str]:
+    # A colon denotes an alternate data stream on NTFS. Keep the logical
+    # hash unchanged, but store new Windows bodies as ordinary files.
+    portable = ref.replace(":", "-")
+    return (portable, ref) if os.name == "nt" else (ref, portable)
+
+
+def _snapshot_directory(directory: Path) -> Path:
+    """Keep the entire digest on Windows even in a deeply nested checkout."""
+    if os.name != "nt":
+        return directory
+    # The extended path prefix requires an absolute, normalized path. Use it
+    # consistently rather than estimating a UTF-16 limit from Python len().
+    absolute = os.path.abspath(directory)
+    if absolute.startswith("\\\\?\\"):
+        return Path(absolute)
+    if absolute.startswith("\\\\"):
+        absolute = "UNC\\" + absolute[2:]
+    return Path("\\\\?\\" + absolute)
+
+
+def read_snapshot(directory: Path, ref: str | None) -> bytes:
+    """Read native files first, then legacy NTFS streams or copied Windows files."""
+    if not isinstance(ref, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", ref):
+        raise FileNotFoundError("invalid snapshot reference")
+    directory = _snapshot_directory(directory)
+    native, alternate = _snapshot_names(ref)
+    try:
+        return (directory / native).read_bytes()
+    except FileNotFoundError:
+        return (directory / alternate).read_bytes()
 
 
 def write_snapshot(snapshots_dir: str | Path, body: bytes) -> str:
     """Store bytes as ``snapshots/<content_hash>`` and return the hash."""
     ref = sha256_ref(body)
-    d = Path(snapshots_dir)
+    d = _snapshot_directory(Path(snapshots_dir))
     d.mkdir(parents=True, exist_ok=True)
-    (d / ref).write_bytes(body)
+    path = d / _snapshot_names(ref)[0]
+    # Earlier items in this run can already reference the same file.
+    # Never truncate their evidence while storing a duplicate response.
+    try:
+        with path.open("xb") as stream:
+            stream.write(body)
+    except FileExistsError:
+        if path.read_bytes() != body:
+            raise OSError(f"existing snapshot does not match {ref}") from None
     return ref
 
 
@@ -156,14 +197,21 @@ _NUM_STRIP = re.compile("[" + re.escape(" ,_" + chr(0xA0) + chr(0x202F)) + "]")
 _NUM_FRAGMENT = re.compile(r"[0-9.]+")
 
 
-def _numeric_evidence_ok(evidence_norm: str, value: str) -> bool:
+def _numeric_evidence_ok(text_norm: str, evidence_norm: str, value: str) -> bool:
     target = parse_decimal(value)
     if target is None:
         return False
     compact = _NUM_STRIP.sub("", evidence_norm)
-    for frag in _NUM_FRAGMENT.findall(compact):  # maximal runs only
-        d = parse_decimal(frag)
-        if d is not None and exact(d) == exact(target):
+    for frag in _NUM_FRAGMENT.finditer(compact):
+        d = parse_decimal(frag.group())
+        if d is None or exact(d) != exact(target):
+            continue
+        # A maximal number in the quote can still be clipped in the source.
+        # Check both edges at the same occurrence of the whole quote. A final
+        # period only continues a decimal when another digit follows it.
+        left = r"(?<![0-9.])" if frag.start() == 0 else ""
+        right = r"(?![0-9]|\.[0-9])" if frag.end() == len(compact) else ""
+        if re.search(left + re.escape(evidence_norm) + right, text_norm):
             return True
     return False
 
@@ -294,7 +342,7 @@ class ItemTools:
             elif f["type"] == "string":
                 if normalize_ws(f["value"]) not in ev:
                     failed.append(f["name"])
-            elif not _numeric_evidence_ok(ev, f["value"]):
+            elif not _numeric_evidence_ok(text_norm, ev, f["value"]):
                 failed.append(f["name"])
         if failed:
             return _err("evidence_rejected", failed_fields=failed)

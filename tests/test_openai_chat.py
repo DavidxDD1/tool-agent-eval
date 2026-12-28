@@ -101,10 +101,23 @@ def test_request_carries_temperature_0_and_model():
     (call,) = t.calls
     body = call["body"]
     assert body["temperature"] == 0 and type(body["temperature"]) is int
+    assert "thinking" not in body
     assert body["model"] == MODEL
     assert call["headers"]["Authorization"] == f"Bearer {KEY}"
     assert call["headers"]["Content-Type"] == "application/json"
     assert call["headers"]["User-Agent"] == USER_AGENT
+
+
+def test_flash_disables_thinking_so_temperature_zero_applies():
+    t = FakeTransport(script_as_native(GOOD_SCRIPT))
+    a = adapter(t, {**ENV, MODEL_ENV: "deepseek-flash", BASE_URL_ENV: "https://gateway.example.test"})
+    a.complete(task_messages())
+    (call,) = t.calls
+    assert call["url"] == "https://gateway.example.test/chat/completions"
+    body = call["body"]
+    assert body["model"] == "deepseek-flash" and body["temperature"] == 0
+    assert body["thinking"] == {"type": "disabled"}
+    assert body["tools"] == tool_definitions(item()["allowed_tools"])
 
 
 def test_every_request_carries_the_same_browser_user_agent():
@@ -140,6 +153,16 @@ def test_base_url_from_env(base, expected):
     t = FakeTransport([text_resp("{}")])
     adapter(t, {**ENV, BASE_URL_ENV: base}).complete(task_messages())
     assert t.calls[0]["url"] == expected
+
+
+@pytest.mark.parametrize("path", ["/v1/", "/v1/chat/completions"])
+def test_base_url_query_is_preserved_after_the_completions_path(path):
+    query = "?revision=preview&route=internal%2Ftest"
+    t = FakeTransport([text_resp("{}")])
+    a = adapter(t, {**ENV, BASE_URL_ENV: "https://gateway.example.test" + path + query})
+    a.complete(task_messages())
+    assert t.calls[0]["url"] == "https://gateway.example.test/v1/chat/completions" + query
+    assert "internal" not in repr(a)
 
 
 @pytest.mark.parametrize("base", ["ftp://example.test/v1", "example.test/v1", "https://"])
@@ -261,6 +284,12 @@ def test_unparseable_native_arguments_are_kept_and_round_trip():
     assert sent[0]["tool_calls"][0]["function"] == {"name": "calculate", "arguments": "{bad"}
 
 
+def test_ambiguous_native_arguments_are_not_silently_rewritten():
+    raw = '{"expression":"1", "expression":"2"}'
+    reply = reply_text({"tool_calls": [{"function": {"name": "calculate", "arguments": raw}}]})
+    assert json.loads(reply)["arguments"] == raw
+
+
 def test_plain_content_is_returned_unchanged():
     final = '{"type": "final", "fields": {"radius_km": "6378.137"}}'
     t = FakeTransport([text_resp(final), text_resp("```json\n{}\n```"), (200, {"choices": [{"message": {"content": None}}]})])
@@ -305,6 +334,25 @@ def test_missing_config_exits_3_before_run_dir_and_prefetch(tmp_path, monkeypatc
     assert not (tmp_path / "runs").exists()
     assert fetch.calls == [] and transport.calls == []
     assert out == "" and KEY not in err
+
+
+@pytest.mark.parametrize("setting,value", [
+    pytest.param(MODEL_ENV, KEY, id="key-in-model"),
+    pytest.param(BASE_URL_ENV, "https://gateway.example.test/" + KEY, id="key-in-endpoint"),
+    (BASE_URL_ENV, "https://[broken"),
+    (BASE_URL_ENV, "https://:443"),
+    (BASE_URL_ENV, "https://gateway.example.test:bad"),
+    (BASE_URL_ENV, "https://gateway.example.test:65536"),
+    (BASE_URL_ENV, "https://gate way.example.test/v1"),
+    (BASE_URL_ENV, "https://gateway.example.test/v1#path"),
+    (BASE_URL_ENV, "https://user:password@gateway.example.test/v1"),
+    (API_KEY_ENV, "invalid\nheader"),
+    (API_KEY_ENV, "粘贴密钥到这里"),
+])
+def test_invalid_endpoint_or_misplaced_key_stops_before_fetch(tmp_path, monkeypatch, setting, value):
+    rc, out, err, transport, fetch = _run(tmp_path, monkeypatch, {**ENV, setting: value})
+    assert rc == 3 and setting in err and KEY not in out + err and value not in out + err
+    assert not transport.calls and not fetch.calls and not (tmp_path / "runs").exists()
 
 
 # --------------------------------------------------------------------------
@@ -352,11 +400,45 @@ def test_key_redacted_when_transport_error_contains_it(tmp_path, monkeypatch):
     assert json.loads((run_dir / "report.json").read_text())["complete"] is False
 
 
+def test_escaped_invalid_final_does_not_corrupt_report(tmp_path, monkeypatch):
+    invalid = r'{"type":"final","fields":{"radius_km":"3","diameter_km":"\ud800"}}'
+    t = FakeTransport([text_resp(invalid), *script_as_native(GOOD_SCRIPT)])
+    rc, _, err, *_ = _run(tmp_path, monkeypatch, ENV, t)
+    assert rc == 0, err
+    assert len(t.calls) == 6 and t.calls[1]["body"]["messages"][-1]["content"] == PARSE_ERROR_MESSAGE
+    report, = (tmp_path / "runs").glob("*/report.json")
+    assert json.loads(report.read_bytes())["items"][0]["final_fields"] == GOOD_SCRIPT[-1]["fields"]
+
+
+def test_broken_outer_message_is_an_adapter_error_before_next_request(tmp_path, monkeypatch):
+    t = FakeTransport([tool_resp("\ud800", {})])
+    rc, _, err, *_ = _run(tmp_path, monkeypatch, ENV, t)
+    assert rc == 3 and len(t.calls) == 1 and "response" in err
+    assert "UnicodeEncodeError" not in err and not (tmp_path / "runs" / "LATEST").exists()
+
+
 def test_key_redacted_from_http_error_body(tmp_path, monkeypatch):
     body = {"error": {"message": f"Incorrect API key provided: {KEY}. Authorization: Bearer {KEY}"}}
     rc, out, err, *_ = _run(tmp_path, monkeypatch, ENV, FakeTransport([(401, body)]))
     assert rc == 3 and "HTTP 401" in err and "[REDACTED]" in err
     assert KEY not in out + err + _all_run_text(tmp_path)
+
+
+@pytest.mark.parametrize("echo", ["final", "escaped_final", "native_tool"])
+def test_successful_response_echoing_key_never_reaches_the_agent(tmp_path, monkeypatch, echo):
+    if echo == "native_tool":
+        replies = [tool_resp("calculate", {"expression": KEY})]
+    else:
+        value = KEY if echo == "final" else KEY.replace("s", r"\u0073")
+        final = json.dumps(GOOD_SCRIPT[-1]).replace(GOOD_SCRIPT[-1]["fields"]["radius_km"], value)
+        replies = script_as_native(GOOD_SCRIPT[:-1]) + [text_resp(final)]
+    rc, out, err, transport, _ = _run(tmp_path, monkeypatch, ENV, FakeTransport(replies))
+    assert rc == 3 and "credential" in err and len(transport.calls) == len(replies)
+    assert KEY not in out + err + _all_run_text(tmp_path)
+    assert all(KEY not in str(c["body"]) for c in transport.calls)
+    (run_dir,) = (tmp_path / "runs").iterdir()
+    report = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+    assert report["complete"] is report["official"] is False and report["items"] == []
 
 
 @pytest.mark.parametrize("before_cut", [12, 20, len(KEY) - 1])
@@ -425,6 +507,18 @@ def test_urllib_transport_posts_and_returns_http_errors(monkeypatch):
     assert req.get_header("Authorization") == "Bearer k"
     # urllib.request.Request stores header names via str.capitalize().
     assert req.get_header("User-agent") == USER_AGENT
+
+
+@pytest.mark.parametrize("target", ["https://other.example.test/", "http://api.openai.com/"])
+def test_model_credential_stays_on_the_configured_request(monkeypatch, target):
+    def fake_open(req, timeout):
+        assert req.get_header("Authorization") == f"Bearer {KEY}"
+        redirect = urllib.request.HTTPRedirectHandler().redirect_request(req, None, 302, "Found", {}, target)
+        assert not redirect.has_header("Authorization")
+        return _Resp(b"{}")
+
+    monkeypatch.setattr(openai_chat, "_open", fake_open)
+    urllib_transport(OFFICIAL_URL, {"Authorization": f"Bearer {KEY}"}, b"{}", 7)
 
 
 def test_adapter_through_urllib_transport_sends_browser_user_agent(monkeypatch):
